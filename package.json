@@ -1,0 +1,13 @@
+{
+  "name": "gemini-agent",
+  "version": "1.0.0",
+  "description": "Agent IA en ligne de commande base sur l'API Gemini (function calling) - lecture/ecriture de fichiers et execution de commandes",
+  "main": "agent.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node agent.js"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1"
+  }
+}
