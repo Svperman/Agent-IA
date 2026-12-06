@@ -10,6 +10,7 @@
     "app": "node mobile-server.js"
   },
   "dependencies": {
-    "@google/generative-ai": "^0.24.1"
+    "@google/generative-ai": "^0.24.1",
+    "nodemailer": "^10.6.4"
   }
 }

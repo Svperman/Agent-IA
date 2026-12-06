@@ -6,6 +6,11 @@
     <meta name="theme-color" content="#101114" />
     <meta name="description" content="Ton agent personnel pour le code, les réseaux et les sciences." />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Atelier IA" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="stylesheet" href="/styles.css" />
     <title>Atelier IA</title>
   </head>
@@ -14,7 +19,9 @@
       <header class="topbar">
         <div class="brand-mark">⌘</div>
         <div class="brand-copy"><strong>Atelier IA</strong><span>Ton ingénieur numérique</span></div>
-        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">✎</button>
+        <button id="logoutButton" class="icon-button logout-button hidden" aria-label="Se déconnecter" title="Se déconnecter">↪</button>
+        <button id="historyButton" class="icon-button history-button" aria-label="Historique des conversations" title="Historique des conversations">☷</button>
+        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">+</button>
       </header>
 
       <section id="welcome" class="welcome">
@@ -67,10 +74,77 @@
         <div class="brand-mark large">⌘</div>
         <div class="eyebrow centered">ACCÈS PRIVÉ</div>
         <h2>Bienvenue dans<br />ton atelier.</h2>
-        <p>Saisis le code affiché dans la fenêtre où tu as lancé l’application.</p>
-        <form id="pinForm"><input id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="64" placeholder="Code affiché sur le PC" aria-label="Code d’accès" /><button>Ouvrir l’atelier <span>→</span></button></form>
-        <div id="pinError" class="pin-error"></div>
+        <p id="authDescription">Connecte-toi pour ouvrir ton atelier.</p>
+        <div id="authError" class="pin-error" role="alert"></div>
+        <div id="oauthOptions" class="oauth-options hidden">
+          <a class="oauth-button" href="/auth/google" data-provider="google">Continuer avec Google</a>
+          <a class="oauth-button" href="/auth/github" data-provider="github">Continuer avec GitHub</a>
+        </div>
+        <div id="authDivider" class="auth-divider hidden"><span>ou avec ton compte Atelier IA</span></div>
+        <form id="emailLoginForm" class="auth-form hidden">
+          <label for="loginEmail">Adresse e-mail</label>
+          <input id="loginEmail" type="email" autocomplete="email" maxlength="254" required />
+          <label for="loginPassword">Mot de passe</label>
+          <div class="password-field">
+            <input id="loginPassword" type="password" autocomplete="current-password" maxlength="128" required />
+            <button class="password-toggle" type="button" data-password-toggle="loginPassword" aria-label="Afficher le mot de passe" title="Afficher le mot de passe">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button type="submit">Se connecter <span>→</span></button>
+          <div class="auth-links"><button id="showSignup" type="button">Créer un compte</button><button id="showForgot" type="button">Mot de passe oublié ?</button></div>
+        </form>
+        <form id="emailSignupForm" class="auth-form hidden">
+          <label for="signupEmail">Adresse e-mail</label>
+          <input id="signupEmail" type="email" autocomplete="email" maxlength="254" required />
+          <label for="signupPassword">Mot de passe (12 caractères minimum)</label>
+          <div class="password-field">
+            <input id="signupPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required />
+            <button class="password-toggle" type="button" data-password-toggle="signupPassword" aria-label="Afficher le mot de passe" title="Afficher le mot de passe">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button type="submit">Créer mon compte <span>→</span></button>
+          <div class="auth-links"><button class="backToLogin" type="button">J’ai déjà un compte</button></div>
+        </form>
+        <form id="forgotPasswordForm" class="auth-form hidden">
+          <label for="forgotEmail">Adresse e-mail du compte</label>
+          <input id="forgotEmail" type="email" autocomplete="email" maxlength="254" required />
+          <button type="submit">Envoyer le lien de récupération <span>→</span></button>
+          <div class="auth-links"><button class="backToLogin" type="button">Retour à la connexion</button></div>
+        </form>
+        <form id="resetPasswordForm" class="auth-form hidden">
+          <label for="resetPassword">Nouveau mot de passe (12 caractères minimum)</label>
+          <div class="password-field">
+            <input id="resetPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" required />
+            <button class="password-toggle" type="button" data-password-toggle="resetPassword" aria-label="Afficher le mot de passe" title="Afficher le mot de passe">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <button type="submit">Changer le mot de passe <span>→</span></button>
+          <div class="auth-links"><button class="backToLogin" type="button">Retour à la connexion</button></div>
+        </form>
+        <button id="pinFallbackToggle" class="pin-fallback-toggle hidden" type="button">Se connecter avec le code du serveur</button>
+        <form id="pinForm" class="auth-form">
+          <label for="pinInput">Code d’accès du serveur</label>
+          <input id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="64" placeholder="Code affiché sur le PC" aria-label="Code d’accès" />
+          <button>Ouvrir l’atelier <span>→</span></button>
+        </form>
       </div>
+    </div>
+    <div id="historyDialog" class="history-dialog hidden">
+      <section class="history-panel" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+        <header class="history-heading">
+          <div><h2 id="historyTitle">Conversations</h2><p>Ton historique reste enregistré sur cet appareil.</p></div>
+          <button id="closeHistory" class="history-close" type="button" aria-label="Fermer">×</button>
+        </header>
+        <div class="history-tabs" role="tablist" aria-label="Historique">
+          <button class="history-tab active" type="button" role="tab" aria-selected="true" data-history-filter="active">Récentes</button>
+          <button class="history-tab" type="button" role="tab" aria-selected="false" data-history-filter="archived">Archivées</button>
+        </div>
+        <div id="conversationList" class="conversation-list"></div>
+        <p id="historyEmpty" class="history-empty hidden"></p>
+      </section>
     </div>
     <script src="/app.js" defer></script>
   </body>

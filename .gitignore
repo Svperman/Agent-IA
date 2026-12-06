@@ -1,4 +1,6 @@
 .env*
+.agent-auth-users.json
+.agent-auth-users.json.tmp
 node_modules/
 mobile/node_modules/
 mobile/.expo/

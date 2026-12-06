@@ -20,9 +20,10 @@ utilisent Gemini via un serveur privé exécuté sur ton PC.
    npm start
    ```
 
-4. Dans l’application, ouvre **Connexion** et saisis l’adresse du serveur et le
-   code temporaire affiché dans le terminal. La PWA est disponible à cette même
-   adresse; Expo démarre son interface native sur son propre port.
+4. Dans l’application, ouvre **Connexion**, saisis l’adresse du serveur puis
+   utilise Google, GitHub ou le compte e-mail configuré. Sans authentification
+   par compte, le code temporaire du terminal reste disponible. La PWA est
+   également disponible à l’adresse du serveur.
 
 Par défaut, le serveur écoute seulement sur le PC. Pour connecter un téléphone
 sur le même Wi-Fi, définis `AGENT_HOST=0.0.0.0` dans `.env` puis redémarre le
