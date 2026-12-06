@@ -63,9 +63,56 @@ function loadDotEnv() {
 }
 
 // --- Sécurité : on reste cantonné au dossier courant ----------------
+// Fichiers jamais lus ni écrits par l'agent : leur contenu partirait chez
+// Gemini (ex. la clé API de .env). Mêmes règles que mobile-server.js.
+const PROTECTED_NAMES = new Set([
+  ".git", ".ssh", ".aws", ".npmrc", ".pypirc", "node_modules",
+  "credentials", "credentials.json", "secrets", "secrets.json", "id_rsa", "id_ed25519",
+]);
+
+function isProtectedPath(relPath) {
+  return relPath.split(/[\\/]/).some((part) => {
+    const name = part.toLowerCase();
+    return (
+      PROTECTED_NAMES.has(name) ||
+      name.startsWith(".env") ||
+      [".pem", ".key", ".p12", ".pfx"].some((ext) => name.endsWith(ext))
+    );
+  });
+}
+
+function isWithinWorkdir(candidate) {
+  // path.relative et non startsWith : "C:\projet-secret" commence par
+  // "C:\projet" mais n'est pas dedans.
+  const rel = path.relative(WORKDIR_REAL, candidate);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+const WORKDIR_REAL = fs.realpathSync(WORKDIR);
+
 function resolveSafe(relPath) {
-  const abs = path.resolve(WORKDIR, relPath);
-  if (!abs.startsWith(WORKDIR)) {
+  if (typeof relPath !== "string" || relPath.includes("\0")) {
+    throw new Error("Chemin invalide.");
+  }
+  const abs = path.resolve(WORKDIR_REAL, relPath);
+  if (!isWithinWorkdir(abs)) {
+    throw new Error("Accès refusé en dehors du dossier de travail.");
+  }
+  const rel = path.relative(WORKDIR_REAL, abs);
+  if (rel && isProtectedPath(rel)) {
+    throw new Error("Ce chemin est protégé (secrets ou dossier système).");
+  }
+  // Suit les liens symboliques : le chemin réel doit aussi rester dans le dossier.
+  let existing = abs;
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  if (!isWithinWorkdir(fs.realpathSync(existing))) {
     throw new Error("Accès refusé en dehors du dossier de travail.");
   }
   return abs;
@@ -187,6 +234,7 @@ function executeTool(name, args) {
         const p = resolveSafe(args.path || ".");
         const entries = fs.readdirSync(p, { withFileTypes: true });
         const listing = entries
+          .filter((e) => !isProtectedPath(e.name))
           .map((e) => (e.isDirectory() ? `[dir]  ${e.name}` : `[file] ${e.name}`))
           .join("\n");
         return { output: listing || "(dossier vide)" };
@@ -200,7 +248,9 @@ function executeTool(name, args) {
           const entries = fs.readdirSync(currentPath, { withFileTypes: true });
           
           for (const entry of entries) {
-            if (entry.name === "node_modules" || entry.name === ".git") continue;
+            // Saute aussi .env, clés, etc. : sinon la recherche enverrait
+            // leur contenu à Gemini.
+            if (isProtectedPath(entry.name)) continue;
             const fullPath = path.join(currentPath, entry.name);
             if (entry.isDirectory()) {
               searchInDir(fullPath);
@@ -269,12 +319,39 @@ function summarizeEntryForText(entry) {
   return `${entry.role}: ${bits.join(" ").slice(0, 400)}`;
 }
 
-async function summarizeHistoryIfNeeded(genAI, chat) {
+// Un tour "propre" commence par un message texte de l'utilisateur (pas par
+// une réponse d'outil). Couper ailleurs séparerait un appel d'outil de son
+// résultat, ce que l'API Gemini refuse.
+function isUserTextTurn(entry) {
+  const parts = entry.parts || [];
+  return (
+    entry.role === "user" &&
+    parts.some((p) => p.text) &&
+    !parts.some((p) => p.functionResponse)
+  );
+}
+
+function findCutIndex(history) {
+  const target = history.length - HISTORY_KEEP_RECENT;
+  // D'abord le premier début de tour propre parmi les échanges récents...
+  for (let i = Math.max(target, 1); i < history.length; i++) {
+    if (isUserTextTurn(history[i])) return i;
+  }
+  // ...sinon le dernier avant eux (on garde alors un peu plus d'historique).
+  for (let i = target - 1; i > 0; i--) {
+    if (isUserTextTurn(history[i])) return i;
+  }
+  return -1;
+}
+
+async function summarizeHistoryIfNeeded(genAI, chat, systemInstruction) {
   const history = await chat.getHistory();
   if (history.length <= HISTORY_SUMMARY_THRESHOLD) return chat;
 
-  const older = history.slice(0, history.length - HISTORY_KEEP_RECENT);
-  const recent = history.slice(history.length - HISTORY_KEEP_RECENT);
+  const cut = findCutIndex(history);
+  if (cut <= 0) return chat; // aucun point de coupe sûr : on garde tout
+  const older = history.slice(0, cut);
+  const recent = history.slice(cut);
 
   const transcript = older.map(summarizeEntryForText).join("\n");
 
@@ -297,11 +374,9 @@ async function summarizeHistoryIfNeeded(genAI, chat) {
 
     console.log("\n[Contexte résumé pour économiser des tokens sur cette longue session]");
 
-    const model = genAI.getGenerativeModel({
-      model: MODEL_NAME,
-      tools,
-      systemInstruction: chat._systemInstruction || undefined,
-    });
+    // La consigne système (et la mémoire) est passée explicitement : avant, elle
+    // était perdue dès le deuxième résumé.
+    const model = genAI.getGenerativeModel({ model: MODEL_NAME, tools, systemInstruction });
     return model.startChat({ history: newHistory });
   } catch (err) {
     // En cas d'échec du résumé, on continue avec l'historique complet.
@@ -326,8 +401,6 @@ async function main() {
 
   let model = genAI.getGenerativeModel({ model: MODEL_NAME, tools, systemInstruction });
   let chat = model.startChat({ history: [] });
-  // Utile pour reconstruire le modèle après un résumé de contexte
-  chat._systemInstruction = systemInstruction;
 
   let planMode = false;
 
@@ -377,7 +450,7 @@ async function main() {
       : userInput;
 
     try {
-      chat = await summarizeHistoryIfNeeded(genAI, chat);
+      chat = await summarizeHistoryIfNeeded(genAI, chat, systemInstruction);
 
       let result = await chat.sendMessage(messageToSend);
 

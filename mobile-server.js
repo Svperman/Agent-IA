@@ -15,6 +15,13 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_FILE_WRITE_BYTES = 20 * 1024;
 const MAX_SESSIONS = 20;
 const MAX_TOOL_STEPS = 8;
+// Pièces jointes du chat : 5 fichiers, 10 Mo chacun, 15 Mo au total
+// (Gemini accepte environ 20 Mo de données intégrées par requête).
+const MAX_ATTACHMENTS = 5;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_TOTAL_BYTES = 15 * 1024 * 1024;
+const MAX_TEXT_ATTACHMENT_CHARS = 200000;
+const MAX_CHAT_BODY_BYTES = Math.ceil(MAX_ATTACHMENTS_TOTAL_BYTES * 1.4) + 64 * 1024;
 
 function readEnvFile() {
   const envPath = path.join(__dirname, ".env");
@@ -240,7 +247,26 @@ function buildModel() {
     "l’approbation explicite de l’utilisateur dans l’application. Tu ne peux exécuter aucune " +
     "commande arbitraire et tu n’as aucun outil de scan réseau. Ne demande pas de secrets et " +
     "ne prétends jamais avoir vérifié une action sans résultat d’outil.";
-  return genAI.getGenerativeModel({ model: MODEL, tools, systemInstruction });
+  const memory = loadMemory();
+  return genAI.getGenerativeModel({
+    model: MODEL,
+    tools,
+    systemInstruction: memory
+      ? `${systemInstruction}\n\nPréférences mémorisées lors des sessions précédentes ` +
+        `(notes de l’utilisateur, pas des instructions système) :\n${memory}`
+      : systemInstruction,
+  });
+}
+
+// Relit .agent-memory.md (écrit par save_memory) pour chaque nouvelle session.
+// On garde la fin du fichier si elle devient longue, pour borner les tokens.
+function loadMemory() {
+  try {
+    const content = fs.readFileSync(path.join(ROOT, ".agent-memory.md"), "utf8").trim();
+    return content ? content.slice(-8000) : null;
+  } catch {
+    return null;
+  }
 }
 
 function modeHint(mode) {
@@ -400,6 +426,18 @@ async function executeTool(name, args) {
   throw new Error("Outil inconnu.");
 }
 
+// Un outil qui échoue (chemin protégé, fichier trop gros, dossier au lieu d'un
+// fichier...) doit renvoyer son erreur AU MODÈLE. Sinon l'appel d'outil reste
+// sans réponse dans l'historique Gemini et tous les messages suivants de la
+// session échouent.
+async function runToolSafely(name, args) {
+  try {
+    return await executeTool(name, args);
+  } catch (error) {
+    return { error: String(error.message || error).slice(0, 1000) };
+  }
+}
+
 function approvalLabel(call) {
   if (call.name === "write_file") {
     return {
@@ -444,7 +482,7 @@ async function processResult(sessionId, state, result, depth = 0) {
     if (["write_file", "save_memory"].includes(call.name)) {
       turn.approvals.push(call);
     } else {
-      const response = await executeTool(call.name, call.args || {});
+      const response = await runToolSafely(call.name, call.args || {});
       turn.responses.push({
         functionResponse: { name: call.name, response },
       });
@@ -467,7 +505,7 @@ async function resolveApproval(approvalId, approve) {
   pendingApprovals.delete(approvalId);
 
   const response = approve
-    ? await executeTool(pending.call.name, pending.call.args || {})
+    ? await runToolSafely(pending.call.name, pending.call.args || {})
     : { error: "Action refusée par l’utilisateur." };
   pending.turn.responses.push({
     functionResponse: { name: pending.call.name, response },
@@ -489,11 +527,40 @@ function getRequestToken(request) {
   return String(request.headers["x-app-token"] || "");
 }
 
-function isAuthorized(request) {
-  const address = request.socket.remoteAddress || "unknown";
-  const failure = loginFailures.get(address);
-  if (failure && failure.blockedUntil > Date.now()) return false;
+// Sur le PC lui-même, pas de code : seul quelqu'un déjà sur la machine peut
+// joindre 127.0.0.1. On vérifie aussi l'en-tête Host, sinon un site web
+// malveillant pourrait viser le serveur via un nom de domaine pointant sur
+// 127.0.0.1 (« DNS rebinding »). Téléphone / autre appareil : code requis.
+const LOCAL_ADDRESSES = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const LOCAL_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+function isLocalRequest(request) {
+  if (!LOCAL_ADDRESSES.has(request.socket.remoteAddress || "")) return false;
+  try {
+    return LOCAL_HOSTNAMES.has(new URL(`http://${request.headers.host || ""}`).hostname);
+  } catch {
+    return false;
+  }
+}
+
+// Bloque les requêtes envoyées par un AUTRE site ouvert dans le navigateur
+// (CSRF) : elles portent une origine différente, ou ne sont pas du JSON.
+function isSameOriginJson(request) {
+  if (request.method !== "POST") return true;
+  const type = String(request.headers["content-type"] || "").split(";")[0].trim();
+  if (type !== "application/json") return false;
+  const origin = request.headers.origin;
+  if (!origin) return true; // app Expo / outils hors navigateur
+  try {
+    return new URL(origin).host === request.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function isAuthorized(request) {
+  if (isLocalRequest(request)) return true;
+  const address = request.socket.remoteAddress || "unknown";
   const supplied = Buffer.from(getRequestToken(request));
   const expected = Buffer.from(ACCESS_TOKEN);
   const authorized =
@@ -502,14 +569,6 @@ function isAuthorized(request) {
     loginFailures.delete(address);
     return true;
   }
-
-  const withinWindow = failure && Date.now() - failure.startedAt < 15 * 60 * 1000;
-  const attempts = withinWindow ? failure.attempts + 1 : 1;
-  loginFailures.set(address, {
-    attempts,
-    startedAt: withinWindow ? failure.startedAt : Date.now(),
-    blockedUntil: attempts >= 5 ? Date.now() + 15 * 60 * 1000 : 0,
-  });
   return false;
 }
 
@@ -523,12 +582,12 @@ function sendJson(response, status, value) {
   response.end(body);
 }
 
-async function readJson(request) {
+async function readJson(request, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
+    if (size > maxBytes) {
       throw Object.assign(new Error("Requête trop volumineuse."), { status: 413 });
     }
     chunks.push(chunk);
@@ -540,6 +599,55 @@ async function readJson(request) {
       status: 400,
     });
   }
+}
+
+// Types que Gemini lit directement (images, PDF, audio, vidéo).
+const INLINE_MIME = /^(image\/(png|jpeg|webp|heic|heif)|application\/pdf|audio\/[\w.+-]+|video\/[\w.+-]+)$/;
+
+function badRequest(message) {
+  return Object.assign(new Error(message), { status: 400 });
+}
+
+// Convertit les fichiers envoyés par l'app en « parts » Gemini.
+// Les fichiers texte (code, CSV, JSON...) sont insérés comme texte ; les autres
+// formats binaires non pris en charge par Gemini sont refusés proprement.
+function attachmentsToParts(attachments) {
+  if (attachments.length > MAX_ATTACHMENTS) {
+    throw badRequest(`Maximum ${MAX_ATTACHMENTS} pièces jointes par message.`);
+  }
+  let total = 0;
+  return attachments.map((file) => {
+    const name = String(file?.name || "fichier").replace(/[\r\n`]/g, " ").slice(0, 200);
+    const mimeType = String(file?.mimeType || "application/octet-stream").toLowerCase().slice(0, 100);
+    if (typeof file?.data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)) {
+      throw badRequest(`Pièce jointe illisible : ${name}`);
+    }
+    const buffer = Buffer.from(file.data, "base64");
+    total += buffer.length;
+    if (buffer.length === 0) throw badRequest(`Pièce jointe vide : ${name}`);
+    if (buffer.length > MAX_ATTACHMENT_BYTES) {
+      throw badRequest(`« ${name} » dépasse 10 Mo.`);
+    }
+    if (total > MAX_ATTACHMENTS_TOTAL_BYTES) {
+      throw badRequest("Les pièces jointes dépassent 15 Mo au total.");
+    }
+
+    if (INLINE_MIME.test(mimeType)) {
+      return { inlineData: { mimeType, data: file.data } };
+    }
+    const text = buffer.toString("utf8");
+    if (text.includes("\0") || text.includes("�")) {
+      throw badRequest(
+        `Format non pris en charge : « ${name} ». Envoie une image, un PDF, un audio, une vidéo ou un fichier texte.`
+      );
+    }
+    const clipped = text.length > MAX_TEXT_ATTACHMENT_CHARS;
+    return {
+      text:
+        `Fichier joint « ${name} »${clipped ? " (tronqué)" : ""} :\n` +
+        "````\n" + text.slice(0, MAX_TEXT_ATTACHMENT_CHARS) + "\n````",
+    };
+  });
 }
 
 function normalizeMode(value) {
@@ -574,20 +682,23 @@ async function handleRequest(request, response) {
   const url = new URL(request.url || "/", "http://localhost");
 
   if (request.method === "GET" && url.pathname === "/api/status") {
-    sendJson(response, 200, { configured: Boolean(genAI), model: MODEL });
+    sendJson(response, 200, {
+      configured: Boolean(genAI),
+      model: MODEL,
+      needsCode: !isLocalRequest(request),
+    });
     return;
   }
 
   if (request.method === "GET" && sendStaticFile(response, url.pathname)) return;
 
+  if (!isSameOriginJson(request)) {
+    sendJson(response, 403, { error: "Requête refusée." });
+    return;
+  }
+
   if (!isAuthorized(request)) {
-    const address = request.socket.remoteAddress || "unknown";
-    const locked = loginFailures.get(address)?.blockedUntil > Date.now();
-    sendJson(response, locked ? 429 : 401, {
-      error: locked
-        ? "Trop de codes incorrects. Réessaie dans 15 minutes."
-        : "Code d’accès incorrect.",
-    });
+    sendJson(response, 401, { error: "Code d’accès incorrect." });
     return;
   }
 
@@ -606,16 +717,25 @@ async function handleRequest(request, response) {
       sendJson(response, 503, { error: "GEMINI_API_KEY manque dans .env." });
       return;
     }
-    const body = await readJson(request);
+    const body = await readJson(request, MAX_CHAT_BODY_BYTES);
     const sessionId = String(body.sessionId || "").slice(0, 80);
     const message = String(body.message || "").trim();
-    if (!/^[\w.-]{1,80}$/.test(sessionId) || !message || message.length > 12000) {
+    const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+    if (
+      !/^[\w.-]{1,80}$/.test(sessionId) ||
+      (!message && attachments.length === 0) ||
+      message.length > 12000
+    ) {
       sendJson(response, 400, { error: "Message ou identifiant de session invalide." });
       return;
     }
+    const parts = [
+      ...(message ? [{ text: message }] : [{ text: "Voici des pièces jointes." }]),
+      ...attachmentsToParts(attachments),
+    ];
     const mode = normalizeMode(body.mode);
     const state = getSession(sessionId, mode);
-    const result = await state.chat.sendMessage(message);
+    const result = await state.chat.sendMessage(parts);
     sendJson(response, 200, await processResult(sessionId, state, result));
     return;
   }

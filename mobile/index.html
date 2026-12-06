@@ -14,7 +14,7 @@
       <header class="topbar">
         <div class="brand-mark">⌘</div>
         <div class="brand-copy"><strong>Atelier IA</strong><span>Ton ingénieur numérique</span></div>
-        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">＋</button>
+        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">✎</button>
       </header>
 
       <section id="welcome" class="welcome">
@@ -41,8 +41,22 @@
           <button class="mode" data-mode="science">Sciences</button>
         </div>
         <form id="composer" class="composer">
-          <textarea id="message" rows="1" placeholder="Décris ce que tu veux faire…" aria-label="Ton message"></textarea>
-          <button id="send" class="send-button" aria-label="Envoyer" type="submit"><span>↑</span></button>
+          <div id="attachments" class="attachments hidden" aria-label="Pièces jointes"></div>
+          <div class="composer-row">
+            <div class="attach-wrap">
+              <button id="attachButton" class="attach-button" type="button" aria-label="Ajouter des images ou des fichiers" aria-haspopup="menu" aria-expanded="false" title="Ajouter des images ou des fichiers">+</button>
+              <div id="attachMenu" class="attach-menu hidden" role="menu">
+                <button type="button" role="menuitem" data-pick="images"><span class="menu-icon">▣</span>Photos et images</button>
+                <button type="button" role="menuitem" data-pick="camera"><span class="menu-icon">◉</span>Prendre une photo</button>
+                <button type="button" role="menuitem" data-pick="files"><span class="menu-icon">▤</span>Fichiers <small>PDF, code, texte, audio…</small></button>
+              </div>
+            </div>
+            <textarea id="message" rows="1" placeholder="Décris ce que tu veux faire…" aria-label="Ton message"></textarea>
+            <button id="send" class="send-button" aria-label="Envoyer" type="submit"><span>↑</span></button>
+          </div>
+          <input id="pickImages" type="file" accept="image/*" multiple hidden />
+          <input id="pickCamera" type="file" accept="image/*" capture="environment" hidden />
+          <input id="pickFiles" type="file" multiple hidden />
         </form>
         <div class="footer-note"><span>●</span> Tes fichiers ne sont lus que quand l’agent en a besoin.</div>
       </footer>
