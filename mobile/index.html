@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101114" />
+    <meta name="description" content="Ton agent personnel pour le code, les réseaux et les sciences." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Atelier IA</title>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand-mark">⌘</div>
+        <div class="brand-copy"><strong>Atelier IA</strong><span>Ton ingénieur numérique</span></div>
+        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">＋</button>
+      </header>
+
+      <section id="welcome" class="welcome">
+        <div class="eyebrow"><span class="pulse"></span> PRÊT À TRAVAILLER</div>
+        <h1>Qu’est-ce qu’on<br /><em>construit</em> aujourd’hui ?</h1>
+        <p>Code, réseau, systèmes et sciences. Décris ton problème : on le résout ensemble, étape par étape.</p>
+        <div class="quick-grid">
+          <button class="quick-card" data-mode="code" data-prompt="Aide-moi à examiner ce projet, comprendre sa structure et repérer une première amélioration utile."><span class="quick-icon code-icon">&lt;/&gt;</span><strong>Construire du code</strong><small>Lire, corriger, améliorer</small><span class="arrow">↗</span></button>
+          <button class="quick-card" data-mode="network" data-prompt="Aide-moi à diagnostiquer mon problème réseau. Commence par me poser les questions utiles et propose des vérifications sûres, une par une."><span class="quick-icon net-icon">⌁</span><strong>Diagnostiquer un réseau</strong><small>Comprendre et dépanner</small><span class="arrow">↗</span></button>
+          <button class="quick-card" data-mode="science" data-prompt="Explique-moi un concept scientifique de façon claire, en séparant les faits établis des hypothèses et des incertitudes."><span class="quick-icon science-icon">✳</span><strong>Explorer les sciences</strong><small>Comprendre les concepts</small><span class="arrow">↗</span></button>
+          <button class="quick-card" data-mode="assistant" data-prompt="Je veux apprendre un sujet informatique. Aide-moi à choisir un point de départ adapté et construis un petit parcours pratique."><span class="quick-icon learn-icon">⌘</span><strong>Apprendre un sujet</strong><small>Un parcours à mon rythme</small><span class="arrow">↗</span></button>
+        </div>
+      </section>
+
+      <section id="conversation" class="conversation hidden" aria-live="polite"></section>
+      <div id="approval" class="approval hidden"></div>
+      <div id="notice" class="notice hidden"></div>
+
+      <footer class="composer-wrap">
+        <div class="mode-row" aria-label="Mode de travail">
+          <button class="mode active" data-mode="assistant">Assistant</button>
+          <button class="mode" data-mode="code">Code</button>
+          <button class="mode" data-mode="network">Réseau</button>
+          <button class="mode" data-mode="science">Sciences</button>
+        </div>
+        <form id="composer" class="composer">
+          <textarea id="message" rows="1" placeholder="Décris ce que tu veux faire…" aria-label="Ton message"></textarea>
+          <button id="send" class="send-button" aria-label="Envoyer" type="submit"><span>↑</span></button>
+        </form>
+        <div class="footer-note"><span>●</span> Tes fichiers ne sont lus que quand l’agent en a besoin.</div>
+      </footer>
+    </main>
+
+    <div id="pinGate" class="gate hidden">
+      <div class="gate-card">
+        <div class="brand-mark large">⌘</div>
+        <div class="eyebrow centered">ACCÈS PRIVÉ</div>
+        <h2>Bienvenue dans<br />ton atelier.</h2>
+        <p>Saisis le code affiché dans la fenêtre où tu as lancé l’application.</p>
+        <form id="pinForm"><input id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="64" placeholder="Code affiché sur le PC" aria-label="Code d’accès" /><button>Ouvrir l’atelier <span>→</span></button></form>
+        <div id="pinError" class="pin-error"></div>
+      </div>
+    </div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

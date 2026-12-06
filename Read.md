@@ -1,4 +1,4 @@
-# Agent Gemini local
+# Agent IA
 
 Un agent IA en ligne de commande façon "Claude Code", propulsé par l'API Gemini
 (niveau gratuit, sans carte bancaire). Il peut lire/écrire des fichiers et
@@ -114,5 +114,46 @@ constante `HISTORY_SUMMARY_THRESHOLD` en haut de `agent.js`.
 
 C'est une base volontairement simple à étendre : ajoute de nouveaux outils
 dans le tableau `tools` de `agent.js` et leur implémentation dans
-`executeTool()` selon tes besoins (ex. recherche web, appel API People,
-lecture de Google Sheets, etc.).
+`executeTool()` selon tes besoins.
+
+## Applications mobiles et agent local
+
+Le dossier `mobile` contient une PWA utilisable sur téléphone et une application
+Expo native Android/iOS. Elles se connectent au serveur Gemini exécuté sur ton PC.
+La clé Gemini ne quitte pas le PC. L’agent peut lire/rechercher les fichiers du
+projet courant et vérifier la syntaxe JavaScript; toute modification de fichier
+doit être approuvée avec aperçu dans l’application. Il ne lance pas de commande
+arbitraire ni de scan réseau.
+
+### Démarrer le serveur
+
+Configure `GEMINI_API_KEY` dans `.env`, puis lance depuis la racine du projet :
+
+```powershell
+npm run app
+```
+
+Le serveur affiche une adresse et un code temporaire à saisir dans l’application.
+Il travaille dans le dossier courant (ou `AGENT_PROJECT_ROOT` si défini) et
+écoute uniquement sur le PC par défaut.
+
+Pour connecter un téléphone sur le même Wi-Fi, ajoute `AGENT_HOST=0.0.0.0` dans
+`.env`, redémarre le serveur et utilise l’adresse Wi-Fi affichée. Le trafic HTTP
+local n’est pas chiffré : utilise un réseau de confiance et n’expose jamais ce
+port à Internet.
+
+### Démarrer l’application Expo
+
+```powershell
+cd mobile
+npm install
+npm start
+```
+
+Ouvre le QR code avec Expo Go. Pour une connexion sur téléphone, l’ordinateur et
+le téléphone doivent être sur le même réseau. La PWA est aussi disponible via
+l’adresse affichée par le serveur.
+
+Les fichiers consultés sont envoyés à Gemini pour répondre à tes demandes. Ne
+fournis pas de secrets ni de code confidentiel. Les réponses doivent être vérifiées;
+aucune performance à 100 % ne peut être garantie.

@@ -5,7 +5,9 @@
   "main": "agent.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node agent.js"
+    "start": "node agent.js",
+    "start:server": "node mobile-server.js",
+    "app": "node mobile-server.js"
   },
   "dependencies": {
     "@google/generative-ai": "^0.24.1"

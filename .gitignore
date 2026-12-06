@@ -1,0 +1,6 @@
+.env*
+node_modules/
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+.DS_Store
