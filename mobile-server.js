@@ -7,6 +7,8 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 const nodemailer = require("nodemailer");
+const { createWorkspace } = require("./workspace");
+const { runShell } = require("./plugins/terminal");
 
 const execFileAsync = promisify(execFile);
 const scryptAsync = promisify(crypto.scrypt);
@@ -116,8 +118,11 @@ if (
 if (process.env.SMTP_SECURE && !["true", "false"].includes(process.env.SMTP_SECURE.toLowerCase())) {
   throw new Error("SMTP_SECURE doit valoir true ou false.");
 }
-if (oauthEnabled && allowedOAuthEmails.size === 0) {
-  throw new Error("AGENT_ALLOWED_EMAILS doit contenir au moins une adresse autorisée pour activer OAuth.");
+// Un compte donne accès à l'agent (fichiers, commandes) : seules les adresses
+// listées dans AGENT_ALLOWED_EMAILS peuvent se connecter, quel que soit le moyen
+// (Google, GitHub ou e-mail + mot de passe).
+if (authRequired && allowedOAuthEmails.size === 0) {
+  throw new Error("AGENT_ALLOWED_EMAILS doit contenir au moins une adresse autorisée pour activer les comptes.");
 }
 if ((oauthEnabled || smtpConfigured) && !process.env.AGENT_PUBLIC_URL) {
   throw new Error("AGENT_PUBLIC_URL est obligatoire pour OAuth et l'envoi des e-mails.");
@@ -287,6 +292,70 @@ const tools = [
   },
 ];
 
+// Explorateur, terminal de l'utilisateur, navigateur et plug-ins (workspace.js).
+const workspace = createWorkspace({ root: ROOT, appDir: __dirname, safePath, isProtectedPath });
+
+// Outils de base + outils des plug-ins activés, recalculés pour chaque
+// nouvelle conversation.
+function currentTools() {
+  return [
+    {
+      functionDeclarations: [
+        ...tools[0].functionDeclarations,
+        ...workspace.pluginDeclarations(),
+      ],
+    },
+  ];
+}
+
+function needsApproval(name) {
+  if (["write_file", "save_memory"].includes(name)) return true;
+  return Boolean(workspace.findPluginTool(name)?.tool.requiresApproval);
+}
+
+// Résumé lisible d'un appel d'outil, affiché dans le bloc « Exécution ».
+function describeCall(name, args = {}) {
+  const labels = {
+    list_directory: () => `Lister ${args.path || "."}`,
+    read_file: () => `Lire ${args.path}`,
+    search_code: () => `Chercher « ${args.pattern} »${args.path ? ` dans ${args.path}` : ""}`,
+    check_javascript: () => `Vérifier la syntaxe de ${args.path}`,
+    write_file: () => `Écrire ${args.path}`,
+    save_memory: () => "Mémoriser une préférence",
+  };
+  if (labels[name]) return String(labels[name]()).slice(0, 300);
+  const plugin = workspace.findPluginTool(name)?.plugin;
+  const detail = Object.values(args).filter((value) => typeof value !== "object").join(" · ");
+  return `${plugin ? `${plugin.name} › ` : ""}${name}${detail ? ` (${detail})` : ""}`.slice(0, 300);
+}
+
+// Une réponse d'outil peut contenir une image (capture d'écran) : elle part au
+// modèle comme partie inlineData, à côté de la réponse de fonction.
+function responseParts(name, response) {
+  const { image, ...rest } = response || {};
+  const parts = [{ functionResponse: { name, response: rest } }];
+  if (image?.data) parts.push({ inlineData: { mimeType: image.mimeType || "image/jpeg", data: image.data } });
+  return parts;
+}
+
+// Réponses de fonctions d'abord, images ensuite.
+function orderParts(parts) {
+  return [...parts.filter((part) => part.functionResponse), ...parts.filter((part) => !part.functionResponse)];
+}
+
+function recordStep(state, name, args, response, startedAt, status) {
+  if (!state.steps) state.steps = [];
+  const text = response?.error ?? response?.output ?? "";
+  state.steps.push({
+    tool: name,
+    label: describeCall(name, args || {}),
+    status: status || (response?.error ? "error" : "ok"),
+    output: String(text).slice(0, 4000),
+    durationMs: Date.now() - startedAt,
+    image: response?.image?.data ? `data:${response.image.mimeType || "image/jpeg"};base64,${response.image.data}` : undefined,
+  });
+}
+
 function isWithinRoot(candidate) {
   const relative = path.relative(ROOT, candidate);
   return (
@@ -366,14 +435,19 @@ function buildModel() {
     "Tu es l’agent personnel de l’utilisateur, compétent en développement logiciel, " +
     "informatique, réseaux et sciences. Réponds en français, explique tes choix et vérifie " +
     "tes hypothèses. Tu peux examiner les fichiers du projet courant, vérifier la syntaxe " +
-    "JavaScript et proposer des modifications. Toute écriture ou mémorisation exige " +
-    "l’approbation explicite de l’utilisateur dans l’application. Tu ne peux exécuter aucune " +
-    "commande arbitraire et tu n’as aucun outil de scan réseau. Ne demande pas de secrets et " +
-    "ne prétends jamais avoir vérifié une action sans résultat d’outil.";
+    "JavaScript et proposer des modifications. Des plug-ins peuvent t’apporter d’autres outils " +
+    "(web, calcul, système, git, terminal PowerShell, contrôle de l’ordinateur par capture " +
+    "d’écran, souris et clavier) : utilise-les quand ils sont utiles et enchaîne les étapes " +
+    "jusqu’à finir la tâche. Si tu n’as pas l’outil executer_commande, donne la commande à " +
+    "l’utilisateur. Pour piloter l’ordinateur : capture d’écran, une action, nouvelle capture " +
+    "pour vérifier. Écritures, commandes et actions sur l’ordinateur exigent l’approbation " +
+    "de l’utilisateur dans l’application : tu demandes, il approuve. Ne demande pas de secrets et " +
+    "ne prétends jamais avoir vérifié une action sans résultat d’outil. Écris en texte simple " +
+    "(gras avec **, blocs de code avec ```), sans formules LaTeX ni $.";
   const memory = loadMemory();
   return genAI.getGenerativeModel({
     model: MODEL,
-    tools,
+    tools: currentTools(),
     systemInstruction: memory
       ? `${systemInstruction}\n\nPréférences mémorisées lors des sessions précédentes ` +
         `(notes de l’utilisateur, pas des instructions système) :\n${memory}`
@@ -406,6 +480,32 @@ function modeHint(mode) {
   return hints[mode] || hints.assistant;
 }
 
+// Remplace model.startChat() de @google/generative-ai : sa session envoie les
+// résultats d'outils avec le rôle « function », que les modèles Gemini récents
+// refusent (« Role 'function' is not supported »). Ici tout ce que l'on envoie
+// a le rôle « user », et l'historique n'avance que si Gemini a répondu.
+function startChat(model) {
+  const history = [];
+  let queue = Promise.resolve();
+  return {
+    history,
+    sendMessage(request) {
+      const parts = (Array.isArray(request) ? request : [request]).map((part) =>
+        typeof part === "string" ? { text: part } : part
+      );
+      const content = { role: "user", parts };
+      const run = queue.then(async () => {
+        const result = await model.generateContent({ contents: [...history, content] });
+        const reply = result.response.candidates?.[0]?.content;
+        if (reply?.parts?.length) history.push(content, { role: "model", parts: reply.parts });
+        return result;
+      });
+      queue = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
 function getSession(id, mode) {
   const now = Date.now();
   for (const [sessionId, state] of sessions) {
@@ -421,7 +521,7 @@ function getSession(id, mode) {
       if (oldest) sessions.delete(oldest[0]);
     }
     const model = buildModel();
-    state = { chat: model.startChat({ history: [] }), mode, lastUsed: now };
+    state = { chat: startChat(model), mode, lastUsed: now };
     sessions.set(id, state);
   }
 
@@ -431,6 +531,10 @@ function getSession(id, mode) {
 }
 
 async function executeTool(name, args) {
+  if (workspace.findPluginTool(name)) {
+    return workspace.runPluginTool(name, args);
+  }
+
   if (name === "list_directory") {
     const target = safePath(args.path || ".");
     const entries = fs.readdirSync(target, { withFileTypes: true });
@@ -568,6 +672,12 @@ function approvalLabel(call) {
       preview: String(call.args.content),
     };
   }
+  if (call.name !== "save_memory") {
+    return {
+      label: describeCall(call.name, call.args || {}),
+      preview: JSON.stringify(call.args || {}, null, 2).slice(0, 4000),
+    };
+  }
   return {
     label: `Mémoriser : ${String(call.args.note).slice(0, 200)}`,
     preview: String(call.args.note).slice(0, 1000),
@@ -602,20 +712,20 @@ async function processResult(sessionId, state, result, depth = 0) {
 
   const turn = { sessionId, state, responses: [], approvals: [], depth };
   for (const call of calls) {
-    if (["write_file", "save_memory"].includes(call.name)) {
+    if (needsApproval(call.name)) {
       turn.approvals.push(call);
     } else {
+      const startedAt = Date.now();
       const response = await runToolSafely(call.name, call.args || {});
-      turn.responses.push({
-        functionResponse: { name: call.name, response },
-      });
+      recordStep(state, call.name, call.args, response, startedAt);
+      turn.responses.push(...responseParts(call.name, response));
     }
   }
 
   if (turn.approvals.length > 0) return requestApproval(turn);
   if (turn.responses.length === 0) return { type: "answer", text: result.response.text() };
 
-  const next = await state.chat.sendMessage(turn.responses);
+  const next = await state.chat.sendMessage(orderParts(turn.responses));
   return processResult(sessionId, state, next, depth + 1);
 }
 
@@ -627,15 +737,22 @@ async function resolveApproval(approvalId, approve) {
   }
   pendingApprovals.delete(approvalId);
 
+  const startedAt = Date.now();
   const response = approve
     ? await runToolSafely(pending.call.name, pending.call.args || {})
     : { error: "Action refusée par l’utilisateur." };
-  pending.turn.responses.push({
-    functionResponse: { name: pending.call.name, response },
-  });
+  recordStep(
+    pending.turn.state,
+    pending.call.name,
+    pending.call.args,
+    response,
+    startedAt,
+    approve ? undefined : "refused"
+  );
+  pending.turn.responses.push(...responseParts(pending.call.name, response));
 
   if (pending.turn.approvals.length > 0) return requestApproval(pending.turn);
-  const next = await pending.turn.state.chat.sendMessage(pending.turn.responses);
+  const next = await pending.turn.state.chat.sendMessage(orderParts(pending.turn.responses));
   return processResult(
     pending.turn.sessionId,
     pending.turn.state,
@@ -1094,6 +1211,9 @@ function sendStaticFile(response, pathname) {
     "/": ["index.html", "text/html"],
     "/index.html": ["index.html", "text/html"],
     "/styles.css": ["styles.css", "text/css"],
+    "/sidebar.css": ["sidebar.css", "text/css"],
+    "/panels.css": ["panels.css", "text/css"],
+    "/panels.js": ["panels.js", "text/javascript"],
     "/app.js": ["app.js", "text/javascript"],
     "/sw.js": ["sw.js", "text/javascript"],
     "/manifest.webmanifest": ["manifest.webmanifest", "application/manifest+json"],
@@ -1190,7 +1310,7 @@ async function handleAccountRequest(request, response, url) {
       user || { passwordSalt: "00000000000000000000000000000000", passwordHash: "0".repeat(128) },
       password
     );
-    if (!user || !user.verified || !passwordMatches) {
+    if (!user || !user.verified || !passwordMatches || !allowedOAuthEmails.has(email)) {
       recordLoginFailure(address);
       sendJson(response, isLockedOut(request) ? 429 : 401, {
         error: isLockedOut(request)
@@ -1228,6 +1348,8 @@ async function handleAccountRequest(request, response, url) {
       return true;
     }
     await withAuthLock(async () => {
+      // Adresse non autorisée : même réponse, mais aucun compte ni e-mail.
+      if (!allowedOAuthEmails.has(email)) return;
       const existing = users.get(email);
       if (existing?.verified || (existing?.verifyExpiresAt > Date.now())) return;
       const credentials = await passwordHash(password);
@@ -1509,8 +1631,10 @@ async function handleRequest(request, response) {
     ];
     const mode = normalizeMode(body.mode);
     const state = getSession(sessionId, mode);
+    state.steps = [];
     const result = await state.chat.sendMessage(parts);
-    sendJson(response, 200, await processResult(sessionId, state, result));
+    const reply = await processResult(sessionId, state, result);
+    sendJson(response, 200, { ...reply, steps: state.steps.splice(0) });
     return;
   }
 
@@ -1520,11 +1644,59 @@ async function handleRequest(request, response) {
       sendJson(response, 400, { error: "Décision d’approbation invalide." });
       return;
     }
-    sendJson(
-      response,
-      200,
-      await resolveApproval(body.approvalId, body.approve)
-    );
+    const state = pendingApprovals.get(body.approvalId)?.turn.state;
+    const reply = await resolveApproval(body.approvalId, body.approve);
+    sendJson(response, 200, { ...reply, steps: state?.steps?.splice(0) || [] });
+    return;
+  }
+
+  // --- Onglet Code : explorateur de fichiers du projet (lecture seule) ---
+  if (request.method === "GET" && url.pathname === "/api/files") {
+    sendJson(response, 200, workspace.listDirectory(url.searchParams.get("path") || "."));
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/api/file") {
+    sendJson(response, 200, workspace.readFileForView(url.searchParams.get("path") || ""));
+    return;
+  }
+
+  // --- Onglet Navigateur : mode lecture d'une page publique ---
+  if (request.method === "GET" && url.pathname === "/api/browse") {
+    sendJson(response, 200, await workspace.readWebPage(url.searchParams.get("url") || ""));
+    return;
+  }
+
+  // --- Onglet Terminal : commandes PowerShell tapées par l'utilisateur ---
+  // Uniquement si le plug-in Terminal est activé (désactivé par défaut).
+  if (request.method === "POST" && url.pathname === "/api/terminal") {
+    if (!workspace.isPluginEnabled("terminal")) {
+      sendJson(response, 403, { error: "Active le plug-in Terminal dans l’onglet Plug-ins pour utiliser le terminal." });
+      return;
+    }
+    const body = await readJson(request);
+    const command = typeof body.command === "string" ? body.command.trim() : "";
+    if (!command || command.length > 4000) {
+      sendJson(response, 400, { error: "Commande vide ou trop longue." });
+      return;
+    }
+    const cwd = typeof body.cwd === "string" && body.cwd ? safePath(body.cwd) : ROOT;
+    console.log(`[terminal] ${request.socket.remoteAddress} : ${command.slice(0, 200)}`);
+    sendJson(response, 200, await runShell(command, { cwd }));
+    return;
+  }
+
+  // --- Onglet Plug-ins : liste et activation ---
+  if (request.method === "GET" && url.pathname === "/api/plugins") {
+    sendJson(response, 200, { plugins: workspace.listPlugins() });
+    return;
+  }
+  if (request.method === "POST" && url.pathname === "/api/plugins") {
+    const body = await readJson(request);
+    if (typeof body.id !== "string" || typeof body.enabled !== "boolean") {
+      sendJson(response, 400, { error: "Plug-in ou état invalide." });
+      return;
+    }
+    sendJson(response, 200, { plugins: workspace.setPluginEnabled(body.id, body.enabled) });
     return;
   }
 

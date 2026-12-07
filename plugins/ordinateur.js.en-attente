@@ -1,0 +1,223 @@
+// Plug-in Contrôle de l'ordinateur (Windows) : capture d'écran, souris, clavier.
+// Désactivé par défaut. La capture d'écran est directe ; chaque action
+// (clic, saisie, touche, défilement, ouverture d'app) attend ton approbation.
+const { spawn } = require("node:child_process");
+
+const MAX_IMAGE_WIDTH = 1366;
+// Dernière capture : sert à convertir les coordonnées de l'image en pixels écran.
+let lastCapture = null;
+
+const PRELUDE = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+if (-not ('AgentInput' -as [type])) {
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class AgentInput {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
+}
+'@
+}
+[AgentInput]::SetProcessDPIAware() | Out-Null
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+`;
+
+function runPowerShell(body, timeoutMs = 30000) {
+  if (process.platform !== "win32") {
+    return Promise.reject(new Error("Le contrôle de l’ordinateur n’est disponible que sous Windows."));
+  }
+  const script = `${PRELUDE}\n${body}`;
+  const encoded = Buffer.from(script, "utf16le").toString("base64");
+  return new Promise((resolve, reject) => {
+    const child = spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) reject(new Error((err || out || `PowerShell a échoué (code ${code}).`).trim().slice(0, 800)));
+      else resolve(out.trim());
+    });
+  });
+}
+
+function toScreen(x, y) {
+  if (!lastCapture) throw new Error("Prends d’abord une capture d’écran (capture_ecran) pour connaître les coordonnées.");
+  const nx = Number(x);
+  const ny = Number(y);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) throw new Error("Coordonnées invalides.");
+  if (nx < 0 || ny < 0 || nx > lastCapture.imageWidth || ny > lastCapture.imageHeight) {
+    throw new Error(`Coordonnées hors de l’image (${lastCapture.imageWidth}×${lastCapture.imageHeight}).`);
+  }
+  return {
+    x: Math.round(lastCapture.left + nx * lastCapture.scale),
+    y: Math.round(lastCapture.top + ny * lastCapture.scale),
+  };
+}
+
+// Échappe un texte pour SendKeys (les caractères + ^ % ~ ( ) { } [ ] sont spéciaux).
+function sendKeysText(text) {
+  return String(text)
+    .replace(/[+^%~(){}[\]]/g, (char) => `{${char}}`)
+    .replace(/\r?\n/g, "{ENTER}")
+    .replace(/\t/g, "{TAB}");
+}
+const psString = (value) => `'${String(value).replace(/'/g, "''")}'`;
+
+async function capture() {
+  const raw = await runPowerShell(String.raw`
+$bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$graphics.CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
+$scale = [Math]::Max(1.0, $screen.Width / ${MAX_IMAGE_WIDTH}.0)
+$w = [int]($screen.Width / $scale); $h = [int]($screen.Height / $scale)
+$small = New-Object System.Drawing.Bitmap $w, $h
+$g2 = [System.Drawing.Graphics]::FromImage($small)
+$g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g2.DrawImage($bitmap, 0, 0, $w, $h)
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+$params = New-Object System.Drawing.Imaging.EncoderParameters 1
+$params.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 70L
+$stream = New-Object System.IO.MemoryStream
+$small.Save($stream, $codec, $params)
+$cursor = [System.Windows.Forms.Cursor]::Position
+@{ left = $screen.Left; top = $screen.Top; width = $screen.Width; height = $screen.Height; imageWidth = $w; imageHeight = $h; scale = $scale; cursorX = $cursor.X; cursorY = $cursor.Y; data = [Convert]::ToBase64String($stream.ToArray()) } | ConvertTo-Json -Compress
+`);
+  const info = JSON.parse(raw);
+  lastCapture = info;
+  return info;
+}
+
+const point = {
+  x: { type: "number", description: "Abscisse en pixels dans la DERNIÈRE capture d’écran." },
+  y: { type: "number", description: "Ordonnée en pixels dans la DERNIÈRE capture d’écran." },
+};
+
+module.exports = {
+  id: "ordinateur",
+  name: "Contrôle de l’ordinateur",
+  icon: "🖱",
+  defaultEnabled: false,
+  description: "L’agent voit ton écran et utilise la souris et le clavier du PC. Chaque action attend ton approbation.",
+  tools: [
+    {
+      name: "capture_ecran",
+      description:
+        "Prend une capture de l'écran principal du PC et te la montre. Fais-la avant toute action de souris : " +
+        "les coordonnées des autres outils se lisent sur la dernière capture. Refais-en une après chaque action pour vérifier le résultat.",
+      parameters: { type: "object", properties: {} },
+      async run() {
+        const info = await capture();
+        const cursorX = Math.round((info.cursorX - info.left) / info.scale);
+        const cursorY = Math.round((info.cursorY - info.top) / info.scale);
+        return {
+          output: `Capture ${info.imageWidth}×${info.imageHeight} px (écran réel ${info.width}×${info.height}). Pointeur vers (${cursorX}, ${cursorY}).`,
+          image: { mimeType: "image/jpeg", data: info.data },
+        };
+      },
+    },
+    {
+      name: "cliquer",
+      description: "Clique à une position de la dernière capture d'écran.",
+      requiresApproval: true,
+      parameters: {
+        type: "object",
+        properties: {
+          ...point,
+          bouton: { type: "string", enum: ["gauche", "droit"], description: "Bouton de la souris (gauche par défaut)." },
+          double: { type: "boolean", description: "Double-clic (faux par défaut)." },
+        },
+        required: ["x", "y"],
+      },
+      async run(args) {
+        const { x, y } = toScreen(args.x, args.y);
+        const [down, up] = args.bouton === "droit" ? [0x08, 0x10] : [0x02, 0x04];
+        const times = args.double ? 2 : 1;
+        await runPowerShell(`[AgentInput]::SetCursorPos(${x}, ${y}) | Out-Null; Start-Sleep -Milliseconds 60
+for ($i = 0; $i -lt ${times}; $i++) { [AgentInput]::mouse_event(${down}, 0, 0, 0, [UIntPtr]::Zero); [AgentInput]::mouse_event(${up}, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80 }`);
+        return { output: `${args.double ? "Double-clic" : "Clic"} ${args.bouton === "droit" ? "droit " : ""}en (${args.x}, ${args.y}).` };
+      },
+    },
+    {
+      name: "taper_texte",
+      description: "Tape du texte au clavier dans la fenêtre active (clique d'abord dans le bon champ). Les retours à la ligne deviennent Entrée.",
+      requiresApproval: true,
+      parameters: {
+        type: "object",
+        properties: { texte: { type: "string", description: "Le texte à taper." } },
+        required: ["texte"],
+      },
+      async run(args) {
+        const text = String(args.texte || "");
+        if (!text) return { error: "Texte vide." };
+        if (text.length > 5000) return { error: "Texte trop long (5000 caractères maximum)." };
+        await runPowerShell(`[System.Windows.Forms.SendKeys]::SendWait(${psString(sendKeysText(text))})`);
+        return { output: `Texte tapé (${text.length} caractères).` };
+      },
+    },
+    {
+      name: "appuyer_touches",
+      description:
+        "Appuie sur une touche ou un raccourci, en syntaxe SendKeys : {ENTER}, {TAB}, {ESC}, {BACKSPACE}, {DELETE}, {UP}, {DOWN}, {LEFT}, {RIGHT}, {F5}, " +
+        "^c (Ctrl+C), ^v, ^s, %{F4} (Alt+F4), %{TAB} (Alt+Tab), +{TAB} (Maj+Tab). Pour la touche Windows, utilise ouvrir_application à la place.",
+      requiresApproval: true,
+      parameters: {
+        type: "object",
+        properties: { touches: { type: "string", description: "Touche(s) en syntaxe SendKeys." } },
+        required: ["touches"],
+      },
+      async run(args) {
+        const keys = String(args.touches || "");
+        if (!keys || keys.length > 200) return { error: "Touches invalides." };
+        await runPowerShell(`[System.Windows.Forms.SendKeys]::SendWait(${psString(keys)})`);
+        return { output: `Touches envoyées : ${keys}` };
+      },
+    },
+    {
+      name: "defiler",
+      description: "Fait défiler la molette de la souris à une position de la dernière capture.",
+      requiresApproval: true,
+      parameters: {
+        type: "object",
+        properties: {
+          ...point,
+          direction: { type: "string", enum: ["haut", "bas"], description: "Sens du défilement." },
+          crans: { type: "number", description: "Nombre de crans (1 à 20, 5 par défaut)." },
+        },
+        required: ["x", "y", "direction"],
+      },
+      async run(args) {
+        const { x, y } = toScreen(args.x, args.y);
+        const notches = Math.min(20, Math.max(1, Math.round(Number(args.crans) || 5)));
+        const delta = (args.direction === "haut" ? 1 : -1) * 120 * notches;
+        await runPowerShell(`[AgentInput]::SetCursorPos(${x}, ${y}) | Out-Null; [AgentInput]::mouse_event(0x0800, 0, 0, ${delta}, [UIntPtr]::Zero)`);
+        return { output: `Défilement vers le ${args.direction} de ${notches} crans.` };
+      },
+    },
+    {
+      name: "ouvrir_application",
+      description: "Ouvre une application, un fichier ou une adresse web sur le PC (ex. notepad, calc, explorer, chrome, https://…, C:\\chemin\\fichier.pdf).",
+      requiresApproval: true,
+      parameters: {
+        type: "object",
+        properties: { cible: { type: "string", description: "Nom de l'application, chemin ou URL." } },
+        required: ["cible"],
+      },
+      async run(args) {
+        const target = String(args.cible || "").trim();
+        if (!target) return { error: "Cible vide." };
+        await runPowerShell(`Start-Process ${psString(target)}`);
+        return { output: `Ouvert : ${target}. Attends une seconde puis refais une capture d’écran.` };
+      },
+    },
+  ],
+};

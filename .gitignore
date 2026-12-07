@@ -6,3 +6,4 @@ mobile/node_modules/
 mobile/.expo/
 mobile/dist/
 .DS_Store
+.agent-plugins.json

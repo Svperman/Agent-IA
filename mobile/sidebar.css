@@ -1,0 +1,289 @@
+.app-layout {
+  display: flex;
+  min-height: 100dvh;
+}
+
+.shell {
+  width: 0;
+  max-width: none;
+  flex: 1;
+  margin: 0;
+}
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex: 0 0 270px;
+  flex-direction: column;
+  width: 270px;
+  height: 100dvh;
+  padding: 22px 12px 12px 16px;
+  border-right: 1px solid #292a31;
+  background: #14151a;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 4px 20px;
+}
+
+.sidebar-brand .brand-mark {
+  flex: 0 0 36px;
+}
+
+.sidebar-home,
+.sidebar-new-chat {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 40px;
+  gap: 10px;
+  margin-bottom: 7px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: #d7d6df;
+  text-align: left;
+  font-size: 12px;
+}
+
+.sidebar-home:hover,
+.sidebar-new-chat:hover {
+  border-color: #34353d;
+  background: #ffffff08;
+}
+
+.sidebar-new-chat {
+  border-color: #34353d;
+  background: #1c1d23;
+}
+
+.sidebar-new-chat span {
+  color: var(--lime);
+  font-size: 19px;
+  line-height: 1;
+}
+
+.sidebar-history-heading {
+  margin: 20px 8px 10px;
+  color: #92939f;
+  font: 500 9px 'DM Mono', monospace;
+  letter-spacing: .12em;
+}
+
+.sidebar .history-tabs {
+  gap: 4px;
+  padding: 0 0 10px;
+  border: 0;
+}
+
+.sidebar .history-tab {
+  padding: 6px 9px;
+  font-size: 11px;
+}
+
+.sidebar-conversation-list {
+  min-height: 0;
+  flex: 1;
+  align-content: start;
+  gap: 4px;
+  overflow: auto;
+  padding: 0;
+}
+
+.sidebar .history-item {
+  gap: 3px;
+  padding: 6px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.sidebar .history-item:hover {
+  border-color: #34353d;
+  background: #ffffff08;
+}
+
+.sidebar .history-open {
+  padding: 4px;
+}
+
+.sidebar .history-open strong {
+  font-size: 12px;
+}
+
+.sidebar .history-open small {
+  font-size: 9px;
+}
+
+.sidebar .history-action {
+  padding: 5px 6px;
+  font-size: 9px;
+}
+
+.sidebar .history-empty {
+  margin: 0;
+  padding: 12px 6px;
+  font-size: 11px;
+}
+
+.sidebar-account {
+  position: relative;
+  flex: 0 0 auto;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid #292a31;
+}
+
+.account-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.account-summary::-webkit-details-marker {
+  display: none;
+}
+
+.account-summary:hover,
+.sidebar-account[open] .account-summary {
+  background: #ffffff08;
+}
+
+.account-avatar {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  place-items: center;
+  border-radius: 10px;
+  background: #c8f5681a;
+  color: var(--lime);
+  font-size: 12px;
+}
+
+.account-summary-copy {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.account-summary-copy strong {
+  color: #f4f3f5;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.account-summary-copy small {
+  color: #92939f;
+  font-size: 10px;
+}
+
+.account-chevron {
+  margin-left: auto;
+  color: #92939f;
+  font-size: 15px;
+  transform: rotate(180deg);
+}
+
+.sidebar-account[open] .account-chevron {
+  transform: none;
+}
+
+.account-panel {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 2;
+  padding: 12px;
+  border: 1px solid #34353d;
+  border-radius: 12px;
+  background: #1b1c21;
+  box-shadow: 0 12px 36px #0008;
+}
+
+.account-panel p {
+  margin: 0 0 10px;
+  color: #aaa9b3;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.account-panel button {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid #34353d;
+  border-radius: 8px;
+  background: #24252c;
+  color: #f4f3f5;
+  text-align: left;
+  font-size: 11px;
+}
+
+.account-panel button:hover {
+  border-color: #62636d;
+}
+
+.account-panel button.hidden {
+  display: none;
+}
+
+.sidebar-toggle,
+.sidebar-backdrop {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .app-layout {
+    display: block;
+  }
+
+  .sidebar {
+    position: fixed;
+    z-index: 12;
+    width: min(84vw, 300px);
+    transform: translateX(-101%);
+    visibility: hidden;
+    transition: transform .2s ease, visibility .2s ease;
+  }
+
+  .sidebar-open .sidebar {
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  .sidebar-backdrop:not(.hidden) {
+    position: fixed;
+    z-index: 11;
+    inset: 0;
+    display: block;
+    border: 0;
+    background: #0009;
+  }
+
+  .shell {
+    width: 100%;
+    min-height: 100dvh;
+    padding-right: 16px;
+    padding-left: 16px;
+  }
+
+  .topbar {
+    gap: 10px;
+  }
+
+  .sidebar-toggle {
+    display: grid;
+    flex: 0 0 38px;
+    margin: 0;
+  }
+}

@@ -12,18 +12,55 @@
     <meta name="apple-mobile-web-app-title" content="Atelier IA" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/sidebar.css" />
+    <link rel="stylesheet" href="/panels.css" />
     <title>Atelier IA</title>
   </head>
   <body>
-    <main class="shell">
+    <div id="appLayout" class="app-layout">
+      <aside class="sidebar" aria-label="Navigation principale">
+        <div class="sidebar-brand">
+          <div class="brand-mark">⌘</div>
+          <div class="brand-copy"><strong>Atelier IA</strong><span>Ton ingénieur numérique</span></div>
+        </div>
+        <button id="homeButton" class="sidebar-home" type="button">⌂ Accueil</button>
+        <button id="newChat" class="sidebar-new-chat" type="button"><span>+</span> Nouvelle conversation</button>
+        <div class="sidebar-history-heading">TES CONVERSATIONS</div>
+        <div class="history-tabs" role="tablist" aria-label="Conversations">
+          <button class="history-tab active" type="button" role="tab" aria-selected="true" data-history-filter="active">Récentes</button>
+          <button class="history-tab" type="button" role="tab" aria-selected="false" data-history-filter="archived">Archivées</button>
+        </div>
+        <div id="conversationList" class="conversation-list sidebar-conversation-list"></div>
+        <p id="historyEmpty" class="history-empty hidden"></p>
+        <details id="accountMenu" class="sidebar-account">
+          <summary class="account-summary">
+            <span class="account-avatar" aria-hidden="true">●</span>
+            <span class="account-summary-copy"><strong>Mon compte</strong><small id="accountSummaryStatus">Connexion</small></span>
+            <span class="account-chevron" aria-hidden="true">⌃</span>
+          </summary>
+          <div class="account-panel">
+            <p id="accountStatus">Connecte-toi pour gérer ton compte.</p>
+            <button id="accountLoginButton" type="button">Se connecter</button>
+            <button id="logoutButton" class="hidden" type="button">Se déconnecter</button>
+          </div>
+        </details>
+      </aside>
+      <button id="sidebarBackdrop" class="sidebar-backdrop hidden" type="button" aria-label="Fermer le menu"></button>
+      <main class="shell">
       <header class="topbar">
+        <button id="sidebarToggle" class="icon-button sidebar-toggle" type="button" aria-label="Ouvrir les conversations" aria-expanded="false" title="Ouvrir les conversations">☰</button>
         <div class="brand-mark">⌘</div>
         <div class="brand-copy"><strong>Atelier IA</strong><span>Ton ingénieur numérique</span></div>
-        <button id="logoutButton" class="icon-button logout-button hidden" aria-label="Se déconnecter" title="Se déconnecter">↪</button>
-        <button id="historyButton" class="icon-button history-button" aria-label="Historique des conversations" title="Historique des conversations">☷</button>
-        <button id="newChat" class="icon-button" aria-label="Nouvelle conversation" title="Nouvelle conversation">+</button>
+        <nav class="workspace-tabs" role="tablist" aria-label="Espaces de travail">
+          <button class="workspace-tab active" type="button" role="tab" aria-selected="true" data-panel="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><b>Discussion</b></button>
+          <button class="workspace-tab" type="button" role="tab" aria-selected="false" data-panel="code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></svg><b>Code</b></button>
+          <button class="workspace-tab" type="button" role="tab" aria-selected="false" data-panel="browser"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.2 3 14.8 0 18M12 3c-3 3.2-3 14.8 0 18"/></svg><b>Navigateur</b></button>
+          <button class="workspace-tab" type="button" role="tab" aria-selected="false" data-panel="terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg><b>Terminal</b></button>
+          <button class="workspace-tab" type="button" role="tab" aria-selected="false" data-panel="plugins"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3v4M15 3v4M6 7h12v5a6 6 0 0 1-12 0zM12 18v3"/></svg><b>Plug-ins</b></button>
+        </nav>
       </header>
 
+      <div id="panel-chat" class="panel chat-panel" role="tabpanel">
       <section id="welcome" class="welcome">
         <div class="eyebrow"><span class="pulse"></span> PRÊT À TRAVAILLER</div>
         <h1>Qu’est-ce qu’on<br /><em>construit</em> aujourd’hui ?</h1>
@@ -67,7 +104,66 @@
         </form>
         <div class="footer-note"><span>●</span> Tes fichiers ne sont lus que quand l’agent en a besoin.</div>
       </footer>
-    </main>
+      </div>
+
+      <section id="panel-code" class="panel code-panel hidden" role="tabpanel" aria-label="Code">
+        <div class="code-layout">
+          <div class="file-tree">
+            <div class="panel-toolbar">
+              <button id="filesUp" class="tool-button" type="button" aria-label="Dossier parent" title="Dossier parent">↑</button>
+              <span id="filesPath" class="path-label">.</span>
+              <button id="filesRefresh" class="tool-button" type="button" aria-label="Actualiser" title="Actualiser">↻</button>
+            </div>
+            <div id="fileList" class="file-list"></div>
+          </div>
+          <div class="file-view">
+            <div class="panel-toolbar">
+              <span id="fileName" class="path-label">Choisis un fichier</span>
+              <button id="fileAsk" class="tool-button wide hidden" type="button">Demander à l’agent</button>
+            </div>
+            <pre id="fileContent" class="code-view"><code>Sélectionne un fichier à gauche pour le lire.</code></pre>
+          </div>
+        </div>
+        <div class="activity">
+          <div class="activity-heading">EXÉCUTION DE L’AGENT <small>dernières étapes</small></div>
+          <ol id="activityList" class="activity-list"><li class="activity-empty">Les outils utilisés par l’agent (lecture de fichiers, recherches, plug-ins…) s’afficheront ici.</li></ol>
+        </div>
+      </section>
+
+      <section id="panel-browser" class="panel browser-panel hidden" role="tabpanel" aria-label="Navigateur">
+        <form id="browserForm" class="browser-bar">
+          <button id="browserBack" class="tool-button" type="button" aria-label="Page précédente" title="Page précédente">←</button>
+          <input id="browserUrl" type="text" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="url" placeholder="Adresse ou recherche" aria-label="Adresse web" />
+          <button class="tool-button wide" type="submit">Ouvrir</button>
+        </form>
+        <div class="browser-modes" role="radiogroup" aria-label="Affichage">
+          <button class="browser-mode active" type="button" data-browser-mode="reader">Mode lecture</button>
+          <button class="browser-mode" type="button" data-browser-mode="page">Page réelle</button>
+          <a id="browserExternal" class="browser-external" href="#" target="_blank" rel="noopener noreferrer">Ouvrir dans Safari ↗</a>
+        </div>
+        <div id="browserReader" class="browser-reader"><p class="browser-hint">Le mode lecture affiche le texte de n’importe quelle page publique, même celles qui refusent d’être intégrées. « Page réelle » l’affiche telle quelle quand le site l’autorise.</p></div>
+        <iframe id="browserFrame" class="browser-frame hidden" title="Page web" referrerpolicy="no-referrer" sandbox="allow-scripts allow-forms allow-popups allow-same-origin"></iframe>
+      </section>
+
+      <section id="panel-terminal" class="panel terminal-panel hidden" role="tabpanel" aria-label="Terminal">
+        <div class="eyebrow"><span class="pulse"></span> TERMINAL DU PC</div>
+        <h2 class="panel-title">PowerShell, depuis ton téléphone</h2>
+        <p class="panel-copy">Les commandes s’exécutent sur ton PC, dans le dossier du projet. Il faut activer le plug-in <code>Terminal</code> dans l’onglet Plug-ins.</p>
+        <div id="terminalOutput" class="terminal-output" aria-live="polite"><p class="terminal-hint">Exemples : <code>git status</code>, <code>node --version</code>, <code>Get-ChildItem</code></p></div>
+        <form id="terminalForm" class="terminal-form">
+          <span class="terminal-prompt">PS&gt;</span>
+          <input id="terminalInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="Tape une commande…" aria-label="Commande PowerShell" />
+          <button type="submit" class="terminal-run">Lancer</button>
+        </form>
+      </section>
+
+      <section id="panel-plugins" class="panel plugins-panel hidden" role="tabpanel" aria-label="Plug-ins">
+        <div class="eyebrow"><span class="pulse"></span> PLUG-INS</div>
+        <h2 class="panel-title">Donne de nouveaux outils à ton agent</h2>
+        <p class="panel-copy">Chaque plug-in ajoute des outils que l’agent peut utiliser pendant la discussion. Les changements s’appliquent aux nouvelles conversations. Pour en créer un, ajoute un fichier <code>.js</code> dans le dossier <code>plugins</code> du projet et relance le serveur.</p>
+        <div id="pluginList" class="plugin-list"></div>
+      </section>
+      </main>
 
     <div id="pinGate" class="gate hidden">
       <div class="gate-card">
@@ -132,20 +228,8 @@
         </form>
       </div>
     </div>
-    <div id="historyDialog" class="history-dialog hidden">
-      <section class="history-panel" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
-        <header class="history-heading">
-          <div><h2 id="historyTitle">Conversations</h2><p>Ton historique reste enregistré sur cet appareil.</p></div>
-          <button id="closeHistory" class="history-close" type="button" aria-label="Fermer">×</button>
-        </header>
-        <div class="history-tabs" role="tablist" aria-label="Historique">
-          <button class="history-tab active" type="button" role="tab" aria-selected="true" data-history-filter="active">Récentes</button>
-          <button class="history-tab" type="button" role="tab" aria-selected="false" data-history-filter="archived">Archivées</button>
-        </div>
-        <div id="conversationList" class="conversation-list"></div>
-        <p id="historyEmpty" class="history-empty hidden"></p>
-      </section>
     </div>
     <script src="/app.js" defer></script>
+    <script src="/panels.js" defer></script>
   </body>
 </html>

@@ -31,10 +31,12 @@ const { execSync } = require("child_process");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 
 // --- Config ---------------------------------------------------------
-const MODEL_NAME = "gemini-3.6-flash"; // rapide et gratuit (quota généreux)
 const WORKDIR = process.cwd();
 const MEMORY_FILE = path.join(WORKDIR, ".agent-memory.md");
-const API_KEY = process.env.GEMINI_API_KEY || loadDotEnv();
+const DOT_ENV = loadDotEnv();
+const API_KEY = process.env.GEMINI_API_KEY || DOT_ENV.GEMINI_API_KEY;
+// Même modèle que l'application (GEMINI_MODEL dans .env), sinon le défaut.
+const MODEL_NAME = process.env.GEMINI_MODEL || DOT_ENV.GEMINI_MODEL || "gemini-3.6-flash";
 
 // Au-delà de ce nombre d'entrées dans l'historique, on résume les plus
 // anciennes pour économiser des tokens et rester cohérent sur les
@@ -51,15 +53,20 @@ if (!API_KEY) {
   process.exit(1);
 }
 
+// Lit .env comme mobile-server.js : tolère un BOM en début de fichier, les
+// espaces, les fins de ligne Windows et les guillemets autour des valeurs.
 function loadDotEnv() {
-  const envPath = path.join(WORKDIR, ".env");
-  if (!fs.existsSync(envPath)) return null;
-  const content = fs.readFileSync(envPath, "utf8");
-  for (const line of content.split("\n")) {
-    const match = line.match(/^GEMINI_API_KEY\s*=\s*(.+)$/);
-    if (match) return match[1].trim();
+  const values = {};
+  for (const envPath of [path.join(WORKDIR, ".env"), path.join(__dirname, ".env")]) {
+    if (!fs.existsSync(envPath)) continue;
+    for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+      if (match && values[match[1]] === undefined) {
+        values[match[1]] = match[2].replace(/^(['"])(.*)\1$/, "$2");
+      }
+    }
   }
-  return null;
+  return values;
 }
 
 // --- Sécurité : on reste cantonné au dossier courant ----------------
@@ -307,6 +314,30 @@ function askConfirmation(rl, question) {
   });
 }
 
+// --- Session de chat ---------------------------------------------------
+// Remplace model.startChat() de @google/generative-ai : sa session envoie les
+// résultats d'outils avec le rôle « function », que les modèles Gemini récents
+// refusent (« Role 'function' is not supported »). Ici tout ce que l'on envoie
+// a le rôle « user », et l'historique n'avance que si Gemini a répondu.
+function startChat(model, initialHistory = []) {
+  const history = [...initialHistory];
+  return {
+    async getHistory() {
+      return history.slice();
+    },
+    async sendMessage(request) {
+      const parts = (Array.isArray(request) ? request : [request]).map((part) =>
+        typeof part === "string" ? { text: part } : part
+      );
+      const content = { role: "user", parts };
+      const result = await model.generateContent({ contents: [...history, content] });
+      const reply = result.response.candidates?.[0]?.content;
+      if (reply?.parts?.length) history.push(content, { role: "model", parts: reply.parts });
+      return result;
+    },
+  };
+}
+
 // --- Résumé de contexte pour les sessions longues ---------------------
 function summarizeEntryForText(entry) {
   const parts = entry.parts || [];
@@ -377,7 +408,7 @@ async function summarizeHistoryIfNeeded(genAI, chat, systemInstruction) {
     // La consigne système (et la mémoire) est passée explicitement : avant, elle
     // était perdue dès le deuxième résumé.
     const model = genAI.getGenerativeModel({ model: MODEL_NAME, tools, systemInstruction });
-    return model.startChat({ history: newHistory });
+    return startChat(model, newHistory);
   } catch (err) {
     // En cas d'échec du résumé, on continue avec l'historique complet.
     console.error(`[Avertissement] Résumé du contexte impossible : ${err.message}`);
@@ -400,7 +431,7 @@ async function main() {
       : "");
 
   let model = genAI.getGenerativeModel({ model: MODEL_NAME, tools, systemInstruction });
-  let chat = model.startChat({ history: [] });
+  let chat = startChat(model);
 
   let planMode = false;
 
@@ -414,8 +445,14 @@ async function main() {
   if (memory) console.log("(Mémoire des sessions précédentes chargée)");
   console.log("Tape ta demande, '/help' pour les commandes, ou 'exit' pour quitter.\n");
 
+  // Fin de l'entrée (Ctrl+D, ou commandes envoyées par un pipe) : on quitte
+  // proprement au lieu de planter sur « readline was closed ».
+  let inputClosed = false;
+  rl.on("close", () => { inputClosed = true; });
   const ask = () =>
-    new Promise((resolve) => rl.question("\nVous > ", resolve));
+    inputClosed
+      ? Promise.resolve("exit")
+      : new Promise((resolve) => rl.question("\nVous > ", resolve));
 
   while (true) {
     const userInputRaw = await ask();
@@ -493,8 +530,7 @@ async function main() {
           });
         }
 
-        // Envoi explicite du rôle 'user' contenant les retours de fonctions
-        // Envoi direct des parties de réponse (le SDK gère le rôle 'user' automatiquement)
+        // Les résultats d'outils partent avec le rôle « user » (voir startChat).
         result = await chat.sendMessage(functionResponseParts);
       }
 

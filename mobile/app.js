@@ -7,6 +7,8 @@ const sendButton = $("#send");
 const gate = $("#pinGate");
 const approvalBox = $("#approval");
 const notice = $("#notice");
+const appLayout = $("#appLayout");
+const accountMenu = $("#accountMenu");
 const modes = [...document.querySelectorAll(".mode")];
 let mode = "assistant";
 let locked = false;
@@ -42,6 +44,19 @@ function showNotice(message) {
   notice.classList.remove("hidden");
 }
 function hideNotice() { notice.classList.add("hidden"); }
+function setAccountState(authenticated) {
+  $("#accountSummaryStatus").textContent = authenticated ? "Connecté" : "Non connecté";
+  $("#accountStatus").textContent = authenticated
+    ? "Ton compte est connecté à cet appareil."
+    : "Connecte-toi pour accéder à ton compte.";
+  $("#accountLoginButton").classList.toggle("hidden", authenticated);
+  $("#logoutButton").classList.toggle("hidden", !authenticated);
+}
+function setSidebarOpen(open) {
+  appLayout.classList.toggle("sidebar-open", open);
+  $("#sidebarToggle").setAttribute("aria-expanded", String(open));
+  $("#sidebarBackdrop").classList.toggle("hidden", !open);
+}
 function persistCurrentConversation(messageRole) {
   let item = conversations.find((entry) => entry.id === sessionId);
   if (!item) {
@@ -70,7 +85,11 @@ function formatText(text) {
   const chunks = String(text).split(/```([\w+-]*)\n([\s\S]*?)```/g);
   let html = "";
   for (let i = 0; i < chunks.length; i++) {
-    if (i % 3 === 0) html += escapeHtml(chunks[i]).replace(/`([^`]+)`/g, "<code>$1</code>");
+    if (i % 3 === 0) {
+      html += escapeHtml(chunks[i])
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*\n][^*]*?)\*\*/g, "<strong>$1</strong>");
+    }
     else if (i % 3 === 2) html += `<pre><code>${escapeHtml(chunks[i])}</code></pre>`;
   }
   return html;
@@ -193,7 +212,7 @@ function openConversation(id) {
   renderHistory();
   const lastQuestion = [...history].reverse().find((entry) => entry.role === "user");
   setMode(lastQuestion?.mode || "assistant");
-  $("#historyDialog").classList.add("hidden");
+  setSidebarOpen(false);
   approvalBox.classList.add("hidden");
   hideNotice();
 }
@@ -226,6 +245,15 @@ function startNewConversation() {
   hideNotice();
   pending = [];
   renderPending();
+  setSidebarOpen(false);
+}
+function showHome() {
+  if (locked) return;
+  welcome.classList.remove("hidden");
+  conversation.classList.add("hidden");
+  approvalBox.classList.add("hidden");
+  hideNotice();
+  setSidebarOpen(false);
 }
 function setHistoryFilter(filter) {
   historyFilter = filter;
@@ -299,6 +327,8 @@ function showApproval(data) {
   $("#denyAction").addEventListener("click", () => decide(data.approvalId, false));
 }
 function handleResult(result) {
+  // Étapes d'exécution de l'agent (outils, plug-ins) : voir panels.js.
+  if (Array.isArray(result.steps) && result.steps.length) window.showAgentSteps?.(result.steps);
   if (result.type === "approval") showApproval(result);
   else if (result.type === "error") showNotice(result.error);
   else if (result.text) addMessage("assistant", result.text);
@@ -431,7 +461,7 @@ document.addEventListener("click", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     toggleMenu(false);
-    $("#historyDialog").classList.add("hidden");
+    setSidebarOpen(false);
   }
 });
 const pickers = { images: $("#pickImages"), camera: $("#pickCamera"), files: $("#pickFiles") };
@@ -474,14 +504,15 @@ $("#newChat").addEventListener("click", () => {
     startNewConversation();
   }
 });
-$("#historyButton").addEventListener("click", () => {
-  setHistoryFilter("active");
-  $("#historyDialog").classList.remove("hidden");
-  $("#closeHistory").focus();
+$("#homeButton").addEventListener("click", showHome);
+$("#sidebarToggle").addEventListener("click", () => {
+  setSidebarOpen(!appLayout.classList.contains("sidebar-open"));
 });
-$("#closeHistory").addEventListener("click", () => $("#historyDialog").classList.add("hidden"));
-$("#historyDialog").addEventListener("click", (event) => {
-  if (event.target.id === "historyDialog") $("#historyDialog").classList.add("hidden");
+$("#sidebarBackdrop").addEventListener("click", () => setSidebarOpen(false));
+$("#accountLoginButton").addEventListener("click", () => {
+  accountMenu.open = false;
+  setSidebarOpen(false);
+  gate.classList.remove("hidden");
 });
 document.querySelectorAll(".history-tab").forEach((button) => {
   button.addEventListener("click", () => setHistoryFilter(button.dataset.historyFilter));
@@ -494,6 +525,7 @@ $("#pinForm").addEventListener("submit", async (event) => {
     const data = await response.json();
     if (!response.ok) throw new Error("Code incorrect. Le code est affiché dans le terminal du serveur.");
     sessionStorage.setItem(key("token"), token); gate.classList.add("hidden");
+    setAccountState(false);
     if (!data.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
   } catch (error) { showAuthMessage(error.message); }
 });
@@ -534,6 +566,8 @@ async function authenticateWithEmail(event) {
     }
     sessionStorage.removeItem(key("token"));
     token = "";
+    setAccountState(true);
+    accountMenu.open = false;
     gate.classList.add("hidden");
     if (!data.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
     finishNativeLoginIfNeeded();
@@ -677,7 +711,7 @@ fetch("/api/status", {
   $("#emailLoginForm").classList.toggle("hidden", !emailAuthEnabled || resetMode);
   $("#pinFallbackToggle").classList.toggle("hidden", status.authRequired || !emailAuthEnabled || resetMode);
   $("#pinForm").classList.toggle("hidden", status.authRequired || resetMode);
-  if (status.accountAuthenticated) $("#logoutButton").classList.remove("hidden");
+  setAccountState(status.accountAuthenticated);
   if (status.authenticated && nativeRedirectUri) finishNativeLoginIfNeeded();
   if (status.requiresLogin || query.has("reset") || query.has("authError") || query.has("verified")) {
     sessionStorage.removeItem(key("token"));
