@@ -6,11 +6,18 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
+const nodemailer = require("nodemailer");
 
 const execFileAsync = promisify(execFile);
+const scryptAsync = promisify(crypto.scrypt);
 const sessions = new Map();
 const pendingApprovals = new Map();
 const loginFailures = new Map();
+const emailRequestLimits = new Map();
+const oauthSessions = new Map();
+const pendingOAuthStates = new Map();
+const nativeAuthTickets = new Map();
+const nativeAuthTokens = new Map();
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_FILE_WRITE_BYTES = 20 * 1024;
 const MAX_SESSIONS = 20;
@@ -34,6 +41,26 @@ function readEnvFile() {
   }
 }
 
+function createNativeAuthTicket(email, provider) {
+  const ticket = crypto.randomBytes(32).toString("hex");
+  nativeAuthTickets.set(ticket, {
+    email,
+    provider,
+    expiresAt: Date.now() + NATIVE_TICKET_TTL_MS,
+  });
+  return ticket;
+}
+
+function createNativeAuthToken(email, provider) {
+  const token = crypto.randomBytes(32).toString("hex");
+  nativeAuthTokens.set(token, {
+    email,
+    provider,
+    expiresAt: Date.now() + OAUTH_SESSION_TTL_MS,
+  });
+  return token;
+}
+
 readEnvFile();
 
 const ROOT = fs.realpathSync(path.resolve(process.env.AGENT_PROJECT_ROOT || process.cwd()));
@@ -46,6 +73,102 @@ const ACCESS_TOKEN =
 const genAI = process.env.GEMINI_API_KEY
   ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
   : null;
+const oauthCredentials = {
+  google: {
+    clientId: process.env.GOOGLE_CLIENT_ID || "",
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
+  },
+  github: {
+    clientId: process.env.GITHUB_CLIENT_ID || "",
+    clientSecret: process.env.GITHUB_CLIENT_SECRET || "",
+  },
+};
+const oauthProviders = Object.keys(oauthCredentials).filter((provider) => {
+  const credentials = oauthCredentials[provider];
+  if (Boolean(credentials.clientId) !== Boolean(credentials.clientSecret)) {
+    throw new Error(`${provider.toUpperCase()}_CLIENT_ID et ${provider.toUpperCase()}_CLIENT_SECRET doivent être configurés ensemble.`);
+  }
+  return Boolean(credentials.clientId);
+});
+const allowedOAuthEmails = new Set(
+  (process.env.AGENT_ALLOWED_EMAILS || "")
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean)
+);
+const oauthEnabled = oauthProviders.length > 0;
+const smtpHost = process.env.SMTP_HOST || "";
+const smtpPort = Number(process.env.SMTP_PORT || (smtpHost ? 587 : 0));
+const smtpUser = process.env.SMTP_USER || "";
+const smtpPassword = process.env.SMTP_PASSWORD || "";
+const smtpFrom = process.env.SMTP_FROM || smtpUser;
+const smtpConfigured = Boolean(smtpHost);
+const smtpRequested = Boolean(
+  smtpHost || process.env.SMTP_PORT || smtpUser || smtpPassword || process.env.SMTP_FROM || process.env.SMTP_SECURE
+);
+const authRequired = oauthEnabled || smtpConfigured;
+if (
+  smtpRequested &&
+  (!smtpUser || !smtpPassword || !smtpFrom || !Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535)
+) {
+  throw new Error("SMTP_HOST, SMTP_USER, SMTP_PASSWORD et SMTP_FROM doivent être configurés avec un port valide.");
+}
+if (process.env.SMTP_SECURE && !["true", "false"].includes(process.env.SMTP_SECURE.toLowerCase())) {
+  throw new Error("SMTP_SECURE doit valoir true ou false.");
+}
+if (oauthEnabled && allowedOAuthEmails.size === 0) {
+  throw new Error("AGENT_ALLOWED_EMAILS doit contenir au moins une adresse autorisée pour activer OAuth.");
+}
+if ((oauthEnabled || smtpConfigured) && !process.env.AGENT_PUBLIC_URL) {
+  throw new Error("AGENT_PUBLIC_URL est obligatoire pour OAuth et l'envoi des e-mails.");
+}
+const appPublicUrl = oauthEnabled || smtpConfigured ? new URL(process.env.AGENT_PUBLIC_URL || "invalid:") : null;
+if (
+  appPublicUrl &&
+  (!["http:", "https:"].includes(appPublicUrl.protocol) ||
+    !appPublicUrl.hostname ||
+    appPublicUrl.username ||
+    appPublicUrl.password ||
+    appPublicUrl.pathname !== "/" ||
+    appPublicUrl.search ||
+    appPublicUrl.hash ||
+    (appPublicUrl.protocol === "http:" &&
+      !["localhost", "127.0.0.1", "[::1]"].includes(appPublicUrl.hostname)))
+) {
+  throw new Error("AGENT_PUBLIC_URL doit être une origine HTTPS valide (HTTP est permis uniquement sur localhost).");
+}
+const oauthPublicUrl = appPublicUrl;
+const mailer = smtpConfigured
+  ? nodemailer.createTransport({
+      host: smtpHost,
+      port: smtpPort,
+      secure: process.env.SMTP_SECURE
+        ? process.env.SMTP_SECURE.toLowerCase() === "true"
+        : smtpPort === 465,
+      auth: { user: smtpUser, pass: smtpPassword },
+    })
+  : null;
+const OAUTH_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const NATIVE_TICKET_TTL_MS = 60 * 1000;
+const NATIVE_REDIRECT_URI = "atelieria://oauth";
+const EMAIL_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+const AUTH_USERS_PATH = path.join(__dirname, ".agent-auth-users.json");
+const AUTH_USERS_TEMP_PATH = `${AUTH_USERS_PATH}.tmp`;
+const users = new Map();
+if (fs.existsSync(AUTH_USERS_PATH)) {
+  const savedUsers = JSON.parse(fs.readFileSync(AUTH_USERS_PATH, "utf8"));
+  if (!savedUsers || typeof savedUsers !== "object" || Array.isArray(savedUsers)) {
+    throw new Error("Le fichier local des comptes est invalide.");
+  }
+  for (const [email, user] of Object.entries(savedUsers)) {
+    if (!user || typeof user.passwordHash !== "string" || typeof user.verified !== "boolean") {
+      throw new Error("Le fichier local des comptes contient un enregistrement invalide.");
+    }
+    users.set(email, user);
+  }
+}
+let authWriteQueue = Promise.resolve();
 const execAllowedExtensions = new Set([".js", ".cjs", ".mjs"]);
 const writableExtensions = new Set([
   ".c",
@@ -558,17 +681,323 @@ function isSameOriginJson(request) {
   }
 }
 
-function isAuthorized(request) {
-  if (isLocalRequest(request)) return true;
-  const address = request.socket.remoteAddress || "unknown";
+function getCookie(request, name) {
+  const cookies = String(request.headers.cookie || "").split(";");
+  for (const cookie of cookies) {
+    const separator = cookie.indexOf("=");
+    if (separator < 0 || cookie.slice(0, separator).trim() !== name) continue;
+    return decodeURIComponent(cookie.slice(separator + 1).trim());
+  }
+  return "";
+}
+
+function isSecureCookie(request) {
+  return Boolean(request.socket.encrypted || appPublicUrl?.protocol === "https:");
+}
+
+function cookieHeader(request, name, value, maxAge) {
+  const secure = isSecureCookie(request) ? "; Secure" : "";
+  return `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+function getOAuthSession(request) {
+  const id = getCookie(request, "atelier_session");
+  const session = id
+    ? oauthSessions.get(id)
+    : nativeAuthTokens.get(getRequestToken(request));
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    if (id) oauthSessions.delete(id);
+    else nativeAuthTokens.delete(getRequestToken(request));
+    return null;
+  }
+  return session;
+}
+
+function isValidAccessToken(request) {
   const supplied = Buffer.from(getRequestToken(request));
   const expected = Buffer.from(ACCESS_TOKEN);
-  const authorized =
-    supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+  return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+}
+
+function normalizeEmail(value) {
+  const email = String(value || "").trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : "";
+}
+
+function passwordHash(password, salt = crypto.randomBytes(16).toString("hex")) {
+  return scryptAsync(password, salt, 64).then((hash) => ({
+    salt,
+    hash: hash.toString("hex"),
+  }));
+}
+
+function hashOneTimeToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function withAuthLock(operation) {
+  const result = authWriteQueue.then(operation);
+  authWriteQueue = result.catch(() => {});
+  return result;
+}
+
+async function persistUsers() {
+  await fs.promises.writeFile(AUTH_USERS_TEMP_PATH, JSON.stringify(Object.fromEntries(users)), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  await fs.promises.rename(AUTH_USERS_TEMP_PATH, AUTH_USERS_PATH);
+}
+
+function consumeEmailToken(tokenHash, tokenField, expiryField, update) {
+  return withAuthLock(async () => {
+    const userEntry = [...users.entries()].find(([, user]) =>
+      user[tokenField] === tokenHash && user[expiryField] > Date.now()
+    );
+    if (!userEntry) return "";
+    const [email, user] = userEntry;
+    users.set(email, await update(user));
+    try {
+      await persistUsers();
+    } catch (error) {
+      users.set(email, user);
+      throw error;
+    }
+    return email;
+  });
+}
+
+function createAuthSession(request, response, email, provider) {
+  const id = crypto.randomBytes(32).toString("hex");
+  oauthSessions.set(id, {
+    email,
+    provider,
+    expiresAt: Date.now() + OAUTH_SESSION_TTL_MS,
+  });
+  response.setHeader("set-cookie", cookieHeader(request, "atelier_session", id, OAUTH_SESSION_TTL_MS / 1000));
+}
+
+function sendRedirect(response, location, cookies = []) {
+  response.writeHead(302, {
+    location,
+    "cache-control": "no-store",
+    "set-cookie": cookies,
+  });
+  response.end();
+}
+
+function appUrl(pathname) {
+  return new URL(pathname, oauthPublicUrl).toString();
+}
+
+function cleanAuthStateCookie(request) {
+  const secure = isSecureCookie(request) ? "; Secure" : "";
+  return `atelier_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+}
+
+async function fetchOAuthJson(url, options) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    if (!response.ok) throw new Error(`OAuth provider returned HTTP ${response.status}.`);
+    return await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getProviderEmail(provider, accessToken) {
+  if (provider === "google") {
+    const profile = await fetchOAuthJson("https://openidconnect.googleapis.com/v1/userinfo", {
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    return profile.email_verified === true ? normalizeEmail(profile.email) : "";
+  }
+
+  const headers = {
+    accept: "application/vnd.github+json",
+    authorization: `Bearer ${accessToken}`,
+    "user-agent": "Atelier-IA",
+    "x-github-api-version": "2022-11-28",
+  };
+  await fetchOAuthJson("https://api.github.com/user", { headers });
+  const emails = await fetchOAuthJson("https://api.github.com/user/emails", { headers });
+  if (!Array.isArray(emails)) return "";
+  const primary = emails.find((item) => item.primary && item.verified);
+  return normalizeEmail(primary?.email);
+}
+
+async function handleOAuthCallback(request, response, url, provider) {
+  if (!oauthProviders.includes(provider)) {
+    sendRedirect(response, "/?authError=unavailable");
+    return;
+  }
+  const callbackState = url.searchParams.get("state") || "";
+  const cookieState = getCookie(request, "atelier_oauth_state");
+  const pending = pendingOAuthStates.get(callbackState);
+  pendingOAuthStates.delete(callbackState);
+  const clearedStateCookie = cleanAuthStateCookie(request);
+  if (
+    !pending ||
+    pending.provider !== provider ||
+    pending.expiresAt <= Date.now() ||
+    !cookieState ||
+    Buffer.byteLength(callbackState) !== Buffer.byteLength(cookieState) ||
+    !crypto.timingSafeEqual(Buffer.from(callbackState), Buffer.from(cookieState))
+  ) {
+    sendRedirect(response, `${appUrl("/")}?authError=state`, [clearedStateCookie]);
+    return;
+  }
+
+  try {
+    const code = url.searchParams.get("code");
+    if (!code || url.searchParams.has("error")) throw new Error("OAuth was not completed.");
+    const credentials = oauthCredentials[provider];
+    const tokenUrl =
+      provider === "google"
+        ? "https://oauth2.googleapis.com/token"
+        : "https://github.com/login/oauth/access_token";
+    const tokenBody = new URLSearchParams({
+      client_id: credentials.clientId,
+      client_secret: credentials.clientSecret,
+      code,
+      redirect_uri: appUrl(`/auth/${provider}/callback`),
+    });
+    const tokenResponse = await fetchOAuthJson(tokenUrl, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: tokenBody,
+    });
+    if (typeof tokenResponse.access_token !== "string" || !tokenResponse.access_token) {
+      throw new Error("OAuth provider did not return an access token.");
+    }
+    const email = await getProviderEmail(provider, tokenResponse.access_token);
+    if (!email || !allowedOAuthEmails.has(email)) {
+      sendRedirect(response, `${appUrl("/")}?authError=notAllowed`, [clearedStateCookie]);
+      return;
+    }
+
+    createAuthSession(request, response, email, provider);
+    const destination = pending.native
+      ? `${appUrl("/")}?native=1&redirect_uri=${encodeURIComponent(pending.redirectUri)}`
+      : appUrl("/");
+    sendRedirect(response, destination, [
+      response.getHeader("set-cookie"),
+      clearedStateCookie,
+    ]);
+  } catch (error) {
+    console.error(`[${new Date().toISOString()}] ${provider} login failed: ${error.message}`);
+    sendRedirect(response, `${appUrl("/")}?authError=provider`, [clearedStateCookie]);
+  }
+}
+
+function startOAuth(request, response, url, provider) {
+  if (!oauthProviders.includes(provider)) {
+    sendRedirect(response, "/?authError=unavailable");
+    return;
+  }
+  const native = url.searchParams.get("flow") === "native";
+  const redirectUri = url.searchParams.get("redirect_uri") || "";
+  if (native && redirectUri !== NATIVE_REDIRECT_URI) {
+    sendRedirect(response, `${appUrl("/")}?authError=redirect`);
+    return;
+  }
+  const state = crypto.randomBytes(32).toString("hex");
+  pendingOAuthStates.set(state, {
+    provider,
+    native,
+    redirectUri: native ? redirectUri : "",
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+  if (pendingOAuthStates.size > 1000) {
+    for (const [key, value] of pendingOAuthStates) {
+      if (value.expiresAt <= Date.now()) pendingOAuthStates.delete(key);
+    }
+  }
+  const callbackUrl = appUrl(`/auth/${provider}/callback`);
+  const authorizationUrl =
+    provider === "google"
+      ? new URL("https://accounts.google.com/o/oauth2/v2/auth")
+      : new URL("https://github.com/login/oauth/authorize");
+  authorizationUrl.search = new URLSearchParams({
+    client_id: oauthCredentials[provider].clientId,
+    redirect_uri: callbackUrl,
+    response_type: "code",
+    scope: provider === "google" ? "openid email profile" : "read:user user:email",
+    state,
+  }).toString();
+  const secure = isSecureCookie(request) ? "; Secure" : "";
+  sendRedirect(response, authorizationUrl.toString(), [
+    `atelier_oauth_state=${state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
+  ]);
+}
+
+// Téléphone / autre appareil : 5 codes faux en 15 minutes bloquent cette
+// adresse 15 minutes. Une requête sans code ne compte pas comme une tentative.
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function isLockedOut(request) {
+  const failure = loginFailures.get(request.socket.remoteAddress || "unknown");
+  return Boolean(failure && failure.blockedUntil > Date.now());
+}
+
+function recordLoginFailure(address) {
+  const now = Date.now();
+  // Borne la mémoire : on oublie les entrées expirées si la table grossit.
+  if (loginFailures.size > 1000) {
+    for (const [key, value] of loginFailures) {
+      if (value.blockedUntil < now && now - value.startedAt > LOGIN_WINDOW_MS) {
+        loginFailures.delete(key);
+      }
+    }
+  }
+  const failure = loginFailures.get(address);
+  const withinWindow = failure && now - failure.startedAt < LOGIN_WINDOW_MS;
+  const attempts = withinWindow ? failure.attempts + 1 : 1;
+  loginFailures.set(address, {
+    attempts,
+    startedAt: withinWindow ? failure.startedAt : now,
+    blockedUntil: attempts >= MAX_LOGIN_ATTEMPTS ? now + LOGIN_WINDOW_MS : 0,
+  });
+}
+
+function isEmailRequestLimited(request) {
+  const now = Date.now();
+  const address = request.socket.remoteAddress || "unknown";
+  if (emailRequestLimits.size > 1000) {
+    for (const [key, value] of emailRequestLimits) {
+      if (now - value.startedAt > LOGIN_WINDOW_MS) emailRequestLimits.delete(key);
+    }
+  }
+  const previous = emailRequestLimits.get(address);
+  const withinWindow = previous && now - previous.startedAt < LOGIN_WINDOW_MS;
+  const attempts = withinWindow ? previous.attempts + 1 : 1;
+  emailRequestLimits.set(address, {
+    attempts,
+    startedAt: withinWindow ? previous.startedAt : now,
+  });
+  return attempts > MAX_LOGIN_ATTEMPTS;
+}
+
+function isAuthorized(request) {
+  if (getOAuthSession(request)) return true;
+  if (!authRequired && isLocalRequest(request)) return true;
+  if (authRequired) return false;
+  const address = request.socket.remoteAddress || "unknown";
+  if (isLockedOut(request)) return false;
+  const token = getRequestToken(request);
+  const authorized = isValidAccessToken(request);
   if (authorized) {
     loginFailures.delete(address);
     return true;
   }
+  if (token) recordLoginFailure(address);
   return false;
 }
 
@@ -599,6 +1028,10 @@ async function readJson(request, maxBytes = MAX_BODY_BYTES) {
       status: 400,
     });
   }
+}
+
+function isJsonObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 // Types que Gemini lit directement (images, PDF, audio, vidéo).
@@ -665,6 +1098,8 @@ function sendStaticFile(response, pathname) {
     "/sw.js": ["sw.js", "text/javascript"],
     "/manifest.webmanifest": ["manifest.webmanifest", "application/manifest+json"],
     "/icon.svg": ["icon.svg", "image/svg+xml"],
+    // iPhone : icône PNG pour « Sur l'écran d'accueil » (iOS ignore le SVG).
+    "/apple-touch-icon.png": ["assets/icon.png", "image/png"],
   };
   const file = files[pathname];
   if (!file) return false;
@@ -673,19 +1108,312 @@ function sendStaticFile(response, pathname) {
   response.writeHead(200, {
     "content-type": `${file[1]}; charset=utf-8`,
     "cache-control": "no-cache",
+    "referrer-policy": "no-referrer",
   });
   fs.createReadStream(filePath).pipe(response);
   return true;
 }
 
+async function verifyPassword(user, password) {
+  if (
+    typeof user.passwordSalt !== "string" ||
+    !/^[a-f0-9]{32}$/.test(user.passwordSalt) ||
+    !/^[a-f0-9]{128}$/.test(user.passwordHash)
+  ) {
+    return false;
+  }
+  const candidate = await scryptAsync(password, user.passwordSalt, 64);
+  return crypto.timingSafeEqual(candidate, Buffer.from(user.passwordHash, "hex"));
+}
+
+async function sendAccountEmail(email, subject, text, html) {
+  if (!mailer) throw Object.assign(new Error("L’envoi d’e-mails n’est pas configuré."), { status: 503 });
+  try {
+    await mailer.sendMail({ from: smtpFrom, to: email, subject, text, html });
+  } catch (error) {
+    console.error(`[${new Date().toISOString()}] E-mail to ${email} failed: ${error.message}`);
+    throw Object.assign(new Error("L’e-mail n’a pas pu être envoyé. Vérifie la configuration SMTP."), {
+      status: 502,
+    });
+  }
+}
+
+function authEmailLink(pathname, token, parameter = "token") {
+  const target = new URL(pathname, appPublicUrl);
+  target.searchParams.set(parameter, token);
+  return target.toString();
+}
+
+function emailHtml(message, link, action) {
+  return `<p>${message}</p><p><a href="${link}">${action}</a></p><p>Si tu n’as pas demandé cette action, ignore cet e-mail.</p>`;
+}
+
+async function handleAccountRequest(request, response, url) {
+  if (request.method === "POST" && url.pathname === "/api/auth/native/exchange") {
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Ticket de connexion invalide." });
+      return true;
+    }
+    const ticket = typeof body.ticket === "string" ? body.ticket : "";
+    const pending = nativeAuthTickets.get(ticket);
+    nativeAuthTickets.delete(ticket);
+    if (!pending || pending.expiresAt <= Date.now()) {
+      sendJson(response, 400, { error: "Le lien de connexion a expiré. Recommence la connexion." });
+      return true;
+    }
+    sendJson(response, 200, {
+      accessToken: createNativeAuthToken(pending.email, pending.provider),
+    });
+    return true;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/login") {
+    const address = request.socket.remoteAddress || "unknown";
+    if (isLockedOut(request)) {
+      sendJson(response, 429, { error: "Trop de tentatives. Réessaie dans 15 minutes." });
+      return true;
+    }
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Adresse e-mail ou mot de passe invalide." });
+      return true;
+    }
+    const email = normalizeEmail(body.email);
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!email || password.length > 128) {
+      sendJson(response, 400, { error: "Adresse e-mail ou mot de passe invalide." });
+      return true;
+    }
+    const user = users.get(email);
+    const passwordMatches = await verifyPassword(
+      user || { passwordSalt: "00000000000000000000000000000000", passwordHash: "0".repeat(128) },
+      password
+    );
+    if (!user || !user.verified || !passwordMatches) {
+      recordLoginFailure(address);
+      sendJson(response, isLockedOut(request) ? 429 : 401, {
+        error: isLockedOut(request)
+          ? "Trop de tentatives. Réessaie dans 15 minutes."
+          : "Adresse e-mail ou mot de passe incorrect.",
+      });
+      return true;
+    }
+    loginFailures.delete(address);
+    createAuthSession(request, response, email, "email");
+    sendJson(response, 200, { authenticated: true, configured: Boolean(genAI) });
+    return true;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/register") {
+    if (!smtpConfigured) {
+      sendJson(response, 503, { error: "L’inscription nécessite une configuration SMTP pour vérifier l’adresse e-mail." });
+      return true;
+    }
+    if (isEmailRequestLimited(request)) {
+      sendJson(response, 429, { error: "Trop de demandes. Réessaie dans 15 minutes." });
+      return true;
+    }
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Les informations du compte sont invalides." });
+      return true;
+    }
+    const email = normalizeEmail(body.email);
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!email || password.length < 12 || password.length > 128) {
+      sendJson(response, 400, {
+        error: "Saisis une adresse valide et un mot de passe de 12 à 128 caractères.",
+      });
+      return true;
+    }
+    await withAuthLock(async () => {
+      const existing = users.get(email);
+      if (existing?.verified || (existing?.verifyExpiresAt > Date.now())) return;
+      const credentials = await passwordHash(password);
+      const token = crypto.randomBytes(32).toString("hex");
+      const user = {
+        email,
+        passwordSalt: credentials.salt,
+        passwordHash: credentials.hash,
+        verified: false,
+        verifyTokenHash: hashOneTimeToken(token),
+        verifyExpiresAt: Date.now() + EMAIL_TOKEN_TTL_MS,
+        resetTokenHash: "",
+        resetExpiresAt: 0,
+        createdAt: existing?.createdAt || Date.now(),
+      };
+      const link = authEmailLink("/auth/verify-email", token);
+      await sendAccountEmail(
+        email,
+        "Vérifie ton adresse e-mail — Atelier IA",
+        `Pour terminer ton inscription, ouvre ce lien : ${link}`,
+        emailHtml("Vérifie ton adresse e-mail pour activer ton compte.", link, "Activer mon compte")
+      );
+      users.set(email, user);
+      try {
+        await persistUsers();
+      } catch (error) {
+        if (existing) users.set(email, existing);
+        else users.delete(email);
+        throw error;
+      }
+    });
+    sendJson(response, 202, {
+      message: "Si cette adresse peut être inscrite, un e-mail de vérification vient d’être envoyé.",
+    });
+    return true;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/password/forgot") {
+    if (!smtpConfigured) {
+      sendJson(response, 503, { error: "La récupération nécessite une configuration SMTP." });
+      return true;
+    }
+    if (isEmailRequestLimited(request)) {
+      sendJson(response, 429, { error: "Trop de demandes. Réessaie dans 15 minutes." });
+      return true;
+    }
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Adresse e-mail invalide." });
+      return true;
+    }
+    const email = normalizeEmail(body.email);
+    if (email) {
+      await withAuthLock(async () => {
+        const user = users.get(email);
+        if (!user?.verified) return;
+        const token = crypto.randomBytes(32).toString("hex");
+        const updated = {
+          ...user,
+          resetTokenHash: hashOneTimeToken(token),
+          resetExpiresAt: Date.now() + PASSWORD_RESET_TTL_MS,
+        };
+        users.set(email, updated);
+        try {
+          await persistUsers();
+        } catch (error) {
+          users.set(email, user);
+          throw error;
+        }
+        const link = authEmailLink("/", token, "reset");
+        try {
+          await sendAccountEmail(
+            email,
+            "Réinitialisation du mot de passe — Atelier IA",
+            `Pour choisir un nouveau mot de passe (lien valable 30 minutes), ouvre : ${link}`,
+            emailHtml("Une réinitialisation de mot de passe a été demandée.", link, "Choisir un nouveau mot de passe")
+          );
+        } catch (error) {
+          users.set(email, user);
+          await persistUsers();
+          throw error;
+        }
+      });
+    }
+    sendJson(response, 200, {
+      message: "Si un compte vérifié correspond à cette adresse, un lien de récupération a été envoyé.",
+    });
+    return true;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/password/reset") {
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Les informations de réinitialisation sont invalides." });
+      return true;
+    }
+    const token = typeof body.token === "string" ? body.token : "";
+    const password = typeof body.password === "string" ? body.password : "";
+    if (password.length < 12 || password.length > 128) {
+      sendJson(response, 400, { error: "Le nouveau mot de passe doit contenir de 12 à 128 caractères." });
+      return true;
+    }
+    const tokenHash = hashOneTimeToken(token);
+    const email = await consumeEmailToken(
+      tokenHash,
+      "resetTokenHash",
+      "resetExpiresAt",
+      async (user) => {
+        const credentials = await passwordHash(password);
+        return {
+          ...user,
+          passwordSalt: credentials.salt,
+          passwordHash: credentials.hash,
+          resetTokenHash: "",
+          resetExpiresAt: 0,
+        };
+      }
+    );
+    if (!email) {
+      sendJson(response, 400, { error: "Ce lien est invalide ou a expiré. Demande-en un nouveau." });
+      return true;
+    }
+    for (const [sessionId, session] of oauthSessions) {
+      if (session.email === email) oauthSessions.delete(sessionId);
+    }
+    sendJson(response, 200, { message: "Mot de passe modifié. Tu peux te connecter." });
+    return true;
+  }
+
+  return false;
+}
+
 async function handleRequest(request, response) {
   const url = new URL(request.url || "/", "http://localhost");
 
+  const oauthStart = url.pathname.match(/^\/auth\/(google|github)$/);
+  if (request.method === "GET" && oauthStart) {
+    startOAuth(request, response, url, oauthStart[1]);
+    return;
+  }
+  const oauthCallback = url.pathname.match(/^\/auth\/(google|github)\/callback$/);
+  if (request.method === "GET" && oauthCallback) {
+    await handleOAuthCallback(request, response, url, oauthCallback[1]);
+    return;
+  }
+  if (request.method === "GET" && url.pathname === "/auth/verify-email") {
+    if (!smtpConfigured) {
+      sendRedirect(response, "/?authError=verification");
+      return;
+    }
+    const token = url.searchParams.get("token") || "";
+    const tokenHash = hashOneTimeToken(token);
+    const email = await consumeEmailToken(
+      tokenHash,
+      "verifyTokenHash",
+      "verifyExpiresAt",
+      (user) => ({
+        ...user,
+        verified: true,
+        verifyTokenHash: "",
+        verifyExpiresAt: 0,
+      })
+    );
+    if (!email) {
+      sendRedirect(response, `${appUrl("/")}?authError=verification`);
+      return;
+    }
+    sendRedirect(response, `${appUrl("/")}?verified=1`);
+    return;
+  }
+
   if (request.method === "GET" && url.pathname === "/api/status") {
+    const authenticated = Boolean(
+      getOAuthSession(request) ||
+      (!authRequired && (isValidAccessToken(request) || isLocalRequest(request)))
+    );
     sendJson(response, 200, {
       configured: Boolean(genAI),
       model: MODEL,
       needsCode: !isLocalRequest(request),
+      authenticated,
+      accountAuthenticated: Boolean(getOAuthSession(request)),
+      authRequired,
+      requiresLogin: !authenticated,
+      oauthProviders,
+      emailAuthEnabled: smtpConfigured,
     });
     return;
   }
@@ -697,8 +1425,15 @@ async function handleRequest(request, response) {
     return;
   }
 
+  if (await handleAccountRequest(request, response, url)) return;
+
   if (!isAuthorized(request)) {
-    sendJson(response, 401, { error: "Code d’accès incorrect." });
+    const locked = isLockedOut(request);
+    sendJson(response, locked ? 429 : 401, {
+      error: locked
+        ? "Trop de codes incorrects. Réessaie dans 15 minutes."
+        : "Code d’accès incorrect.",
+    });
     return;
   }
 
@@ -709,6 +1444,45 @@ async function handleRequest(request, response) {
 
   if (request.method === "POST" && url.pathname === "/api/auth") {
     sendJson(response, 200, { authenticated: true, configured: Boolean(genAI) });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/auth/native/ticket") {
+    const body = await readJson(request);
+    if (!isJsonObject(body)) {
+      sendJson(response, 400, { error: "Adresse de retour native invalide." });
+      return;
+    }
+    if (body.redirectUri !== NATIVE_REDIRECT_URI) {
+      sendJson(response, 400, { error: "Adresse de retour native invalide." });
+      return;
+    }
+    const session = getOAuthSession(request);
+    if (!session) {
+      sendJson(response, 401, { error: "Reconnecte-toi pour continuer." });
+      return;
+    }
+    for (const [ticket, pending] of nativeAuthTickets) {
+      if (pending.expiresAt <= Date.now()) nativeAuthTickets.delete(ticket);
+    }
+    const ticket = createNativeAuthTicket(session.email, session.provider);
+    sendJson(response, 200, {
+      redirectUrl: `${NATIVE_REDIRECT_URI}?ticket=${encodeURIComponent(ticket)}`,
+    });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/logout") {
+    const sessionId = getCookie(request, "atelier_session");
+    if (sessionId) oauthSessions.delete(sessionId);
+    const nativeToken = getRequestToken(request);
+    if (nativeToken) nativeAuthTokens.delete(nativeToken);
+    const secure = isSecureCookie(request) ? "; Secure" : "";
+    response.setHeader(
+      "set-cookie",
+      `atelier_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
+    );
+    sendJson(response, 200, { authenticated: false });
     return;
   }
 

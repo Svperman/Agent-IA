@@ -12,16 +12,57 @@ let mode = "assistant";
 let locked = false;
 const key = (name) => `atelier:${name}`;
 const newSessionId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+function conversationTitle(messages) {
+  const firstQuestion = messages.find((item) => item.role === "user" && item.text?.trim());
+  return firstQuestion ? firstQuestion.text.trim().replace(/\s+/g, " ").slice(0, 64) : "Nouvelle conversation";
+}
 let token = sessionStorage.getItem(key("token")) || "";
 let sessionId = localStorage.getItem(key("session")) || newSessionId();
-let history = JSON.parse(localStorage.getItem(key("history")) || "[]");
+const legacyHistory = JSON.parse(localStorage.getItem(key("history")) || "[]");
+let conversations = JSON.parse(localStorage.getItem(key("conversations")) || "[]");
+if (!Array.isArray(conversations)) conversations = [];
+const savedConversation = conversations.find((item) => item.id === sessionId && Array.isArray(item.messages));
+let history = savedConversation ? savedConversation.messages : legacyHistory;
+let historyFilter = "active";
+if (!savedConversation && history.length) {
+  conversations.push({
+    id: sessionId,
+    title: conversationTitle(history),
+    updatedAt: Date.now(),
+    archived: false,
+    messages: history,
+  });
+  localStorage.setItem(key("conversations"), JSON.stringify(conversations));
+}
 localStorage.setItem(key("session"), sessionId);
+localStorage.setItem(key("history"), JSON.stringify(history));
 
 function showNotice(message) {
   notice.textContent = message;
   notice.classList.remove("hidden");
 }
 function hideNotice() { notice.classList.add("hidden"); }
+function persistCurrentConversation(messageRole) {
+  let item = conversations.find((entry) => entry.id === sessionId);
+  if (!item) {
+    item = {
+      id: sessionId,
+      title: conversationTitle(history),
+      updatedAt: Date.now(),
+      archived: false,
+      messages: [],
+    };
+    conversations.unshift(item);
+  }
+  if (messageRole === "user") {
+    if (!item.title || item.title === "Nouvelle conversation") item.title = conversationTitle(history);
+    item.archived = false;
+  }
+  item.messages = history.slice();
+  item.updatedAt = Date.now();
+  localStorage.setItem(key("history"), JSON.stringify(history));
+  localStorage.setItem(key("conversations"), JSON.stringify(conversations));
+}
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
@@ -36,9 +77,11 @@ function formatText(text) {
 }
 // files : [{ name, previewUrl? }] — seules les vignettes de la session en cours
 // sont affichées ; l'historique sauvegardé ne garde que les noms.
-function addMessage(role, text, save = true, files = []) {
+function addMessage(role, text, save = true, files = [], messageMode = mode) {
   const row = document.createElement("article");
   row.className = `message ${role}`;
+  row.dataset.message = text;
+  row.dataset.mode = messageMode;
   const avatar = role === "user" ? "S" : "⌘";
   const label = role === "user" ? "TOI" : "ATELIER IA";
   const filesHtml = files.length
@@ -46,23 +89,176 @@ function addMessage(role, text, save = true, files = []) {
         ? `<img src="${escapeHtml(f.previewUrl)}" alt="${escapeHtml(f.name)}" />`
         : `<span>📎 ${escapeHtml(f.name)}</span>`).join("")}</div>`
     : "";
-  row.innerHTML = `<div class="avatar">${avatar}</div><div class="message-body"><div class="message-label">${label}</div><div class="message-content">${formatText(text)}</div>${filesHtml}</div>`;
+  row.innerHTML = `<div class="avatar">${avatar}</div><div class="message-body"><div class="message-header"><div class="message-label">${label}</div>${role === "user" ? '<div class="message-actions"></div>' : ""}</div><div class="message-content">${formatText(text)}</div>${filesHtml}</div>`;
+  if (role === "user") {
+    const actions = row.querySelector(".message-actions");
+    const copyButton = document.createElement("button");
+    copyButton.type = "button";
+    copyButton.className = "message-action";
+    copyButton.dataset.action = "copy";
+    copyButton.textContent = "Copier";
+    copyButton.title = "Copier la question";
+    copyButton.setAttribute("aria-label", "Copier la question");
+    copyButton.disabled = !text;
+    copyButton.addEventListener("click", async () => {
+      try {
+        await copyToClipboard(text);
+        copyButton.textContent = "Copié";
+        setTimeout(() => { copyButton.textContent = "Copier"; }, 1500);
+      } catch (error) {
+        showNotice(error.message || "Impossible de copier la question dans le presse-papiers.");
+      }
+    });
+
+    const refreshButton = document.createElement("button");
+    refreshButton.type = "button";
+    refreshButton.className = "message-action";
+    refreshButton.dataset.action = "regenerate";
+    refreshButton.textContent = "↻";
+    refreshButton.title = files.length
+      ? "La régénération n’est pas disponible pour les questions avec fichier joint."
+      : "Régénérer la réponse";
+    refreshButton.setAttribute("aria-label", "Régénérer la réponse");
+    refreshButton.disabled = !text || files.length > 0;
+    refreshButton.addEventListener("click", () => regenerateMessage(row));
+    actions.append(copyButton, refreshButton);
+  }
   conversation.append(row);
   conversation.scrollTop = conversation.scrollHeight;
   welcome.classList.add("hidden");
   conversation.classList.remove("hidden");
   if (save) {
-    history.push({ role, text, files: files.map((f) => ({ name: f.name })) });
+    history.push({
+      role,
+      text,
+      files: files.map((f) => ({ name: f.name })),
+      ...(role === "user" ? { mode: messageMode } : {}),
+    });
     history = history.slice(-80);
-    localStorage.setItem(key("history"), JSON.stringify(history));
+    persistCurrentConversation(role);
   }
 }
 function renderHistory() {
-  history.forEach((item) => addMessage(item.role, item.text, false, item.files || []));
+  history.forEach((item) => addMessage(item.role, item.text, false, item.files || [], item.mode || "assistant"));
   if (history.length) {
     welcome.classList.add("hidden");
     conversation.classList.remove("hidden");
   }
+}
+function renderConversationList() {
+  const list = $("#conversationList");
+  const empty = $("#historyEmpty");
+  const archived = historyFilter === "archived";
+  const visible = conversations
+    .filter((item) => Boolean(item.archived) === archived)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  list.replaceChildren();
+  empty.classList.toggle("hidden", visible.length > 0);
+  empty.textContent = archived ? "Aucune conversation archivée." : "Aucune conversation enregistrée.";
+  visible.forEach((item) => {
+    const row = document.createElement("article");
+    row.className = "history-item";
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "history-open";
+    const title = document.createElement("strong");
+    title.textContent = item.title || "Nouvelle conversation";
+    const details = document.createElement("small");
+    details.textContent = new Date(item.updatedAt).toLocaleString("fr-FR");
+    open.append(title, details);
+    open.addEventListener("click", () => openConversation(item.id));
+
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "history-action";
+    action.textContent = archived ? "Restaurer" : "Archiver";
+    action.setAttribute("aria-label", `${archived ? "Restaurer" : "Archiver"} « ${item.title || "Nouvelle conversation"} »`);
+    action.addEventListener("click", () => toggleArchived(item.id));
+    row.append(open, action);
+    list.append(row);
+  });
+}
+function openConversation(id) {
+  if (locked) {
+    showNotice("Attends la fin de la réponse avant de changer de conversation.");
+    return;
+  }
+  const item = conversations.find((entry) => entry.id === id);
+  if (!item) return;
+  sessionId = item.id;
+  history = item.messages.slice();
+  localStorage.setItem(key("session"), sessionId);
+  localStorage.setItem(key("history"), JSON.stringify(history));
+  conversation.replaceChildren();
+  renderHistory();
+  const lastQuestion = [...history].reverse().find((entry) => entry.role === "user");
+  setMode(lastQuestion?.mode || "assistant");
+  $("#historyDialog").classList.add("hidden");
+  approvalBox.classList.add("hidden");
+  hideNotice();
+}
+function toggleArchived(id) {
+  if (locked) {
+    showNotice("Attends la fin de la réponse avant de modifier l’historique.");
+    return;
+  }
+  const item = conversations.find((entry) => entry.id === id);
+  if (!item) return;
+  if (!item.archived && item.id === sessionId && pending.length
+    && !confirm("Archiver cette conversation et abandonner ses pièces jointes non envoyées ?")) return;
+  item.archived = !item.archived;
+  localStorage.setItem(key("conversations"), JSON.stringify(conversations));
+  if (item.archived && item.id === sessionId) startNewConversation();
+  renderConversationList();
+}
+function startNewConversation() {
+  if (locked) return;
+  sessionId = newSessionId();
+  history = [];
+  mode = "assistant";
+  localStorage.setItem(key("history"), "[]");
+  localStorage.setItem(key("session"), sessionId);
+  setMode(mode);
+  conversation.replaceChildren();
+  conversation.classList.add("hidden");
+  welcome.classList.remove("hidden");
+  approvalBox.classList.add("hidden");
+  hideNotice();
+  pending = [];
+  renderPending();
+}
+function setHistoryFilter(filter) {
+  historyFilter = filter;
+  document.querySelectorAll(".history-tab").forEach((button) => {
+    button.classList.toggle("active", button.dataset.historyFilter === filter);
+    button.setAttribute("aria-selected", String(button.dataset.historyFilter === filter));
+  });
+  renderConversationList();
+}
+async function copyToClipboard(text) {
+  let clipboardError;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch (error) {
+      clipboardError = error;
+    }
+  }
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("readonly", "");
+  field.style.position = "fixed";
+  field.style.opacity = "0";
+  document.body.append(field);
+  let copied;
+  try {
+    field.select();
+    copied = document.execCommand("copy");
+  } finally {
+    field.remove();
+  }
+  if (!copied) throw clipboardError || new Error("Le navigateur n’a pas autorisé la copie.");
 }
 function setMode(next) {
   mode = next;
@@ -106,6 +302,37 @@ function handleResult(result) {
   if (result.type === "approval") showApproval(result);
   else if (result.type === "error") showNotice(result.error);
   else if (result.text) addMessage("assistant", result.text);
+}
+async function regenerateMessage(row) {
+  if (locked) return;
+  const text = row.dataset.message || "";
+  if (!text.trim() || row.querySelector(".message-files")) return;
+  locked = true;
+  sendButton.disabled = true;
+  document.querySelectorAll(".message-action").forEach((button) => { button.disabled = true; });
+  hideNotice();
+  showTyping();
+  try {
+    const result = await request("/api/chat", {
+      sessionId,
+      message: text,
+      mode: row.dataset.mode || "assistant",
+      attachments: [],
+    });
+    finishTyping();
+    handleResult(result);
+  } catch (error) {
+    finishTyping();
+    showNotice(error.message);
+  } finally {
+    locked = false;
+    sendButton.disabled = false;
+    document.querySelectorAll(".message-action").forEach((button) => {
+      const message = button.closest(".message");
+      button.disabled = !message?.dataset.message?.trim()
+        || (button.dataset.action === "regenerate" && Boolean(message.querySelector(".message-files")));
+    });
+  }
 }
 async function decide(approvalId, approve) {
   approvalBox.classList.add("hidden");
@@ -201,7 +428,12 @@ attachButton.addEventListener("click", () => toggleMenu());
 document.addEventListener("click", (event) => {
   if (!event.target.closest(".attach-wrap")) toggleMenu(false);
 });
-document.addEventListener("keydown", (event) => { if (event.key === "Escape") toggleMenu(false); });
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    toggleMenu(false);
+    $("#historyDialog").classList.add("hidden");
+  }
+});
 const pickers = { images: $("#pickImages"), camera: $("#pickCamera"), files: $("#pickFiles") };
 attachMenu.querySelectorAll("[data-pick]").forEach((button) => button.addEventListener("click", () => {
   toggleMenu(false);
@@ -237,11 +469,22 @@ document.querySelectorAll(".quick-card").forEach((button) => button.addEventList
   sendMessage(button.dataset.prompt);
 }));
 $("#newChat").addEventListener("click", () => {
-  if (!history.length || confirm("Commencer une nouvelle conversation ?")) {
-    history = []; sessionId = newSessionId();
-    localStorage.setItem(key("history"), "[]"); localStorage.setItem(key("session"), sessionId);
-    conversation.replaceChildren(); conversation.classList.add("hidden"); welcome.classList.remove("hidden"); approvalBox.classList.add("hidden"); hideNotice();
+  if (locked) return;
+  if ((!history.length && !pending.length) || confirm("Commencer une nouvelle conversation ?")) {
+    startNewConversation();
   }
+});
+$("#historyButton").addEventListener("click", () => {
+  setHistoryFilter("active");
+  $("#historyDialog").classList.remove("hidden");
+  $("#closeHistory").focus();
+});
+$("#closeHistory").addEventListener("click", () => $("#historyDialog").classList.add("hidden"));
+$("#historyDialog").addEventListener("click", (event) => {
+  if (event.target.id === "historyDialog") $("#historyDialog").classList.add("hidden");
+});
+document.querySelectorAll(".history-tab").forEach((button) => {
+  button.addEventListener("click", () => setHistoryFilter(button.dataset.historyFilter));
 });
 $("#pinForm").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -252,16 +495,197 @@ $("#pinForm").addEventListener("submit", async (event) => {
     if (!response.ok) throw new Error("Code incorrect. Le code est affiché dans le terminal du serveur.");
     sessionStorage.setItem(key("token"), token); gate.classList.add("hidden");
     if (!data.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
-  } catch (error) { $("#pinError").textContent = error.message; }
+  } catch (error) { showAuthMessage(error.message); }
 });
-$("#pinInput").addEventListener("input", () => { $("#pinError").textContent = ""; });
+$("#pinInput").addEventListener("input", () => { showAuthMessage(""); });
 
+function showAuthMessage(message, success = false) {
+  const error = $("#authError");
+  error.textContent = message;
+  error.classList.toggle("auth-error-success", success);
+  error.classList.toggle("auth-error-failure", !success);
+}
+function showAuthForm(formId) {
+  document.querySelectorAll(".auth-form").forEach((authForm) => authForm.classList.add("hidden"));
+  if (formId) $(`#${formId}`).classList.remove("hidden");
+  showAuthMessage("");
+}
+async function submitAuthRequest(path, payload) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "La demande a échoué.");
+  return data;
+}
+async function authenticateWithEmail(event) {
+  event.preventDefault();
+  const formId = event.currentTarget.id;
+  const email = formId === "emailLoginForm" ? $("#loginEmail").value : $("#signupEmail").value;
+  const password = formId === "emailLoginForm" ? $("#loginPassword").value : $("#signupPassword").value;
+  const path = formId === "emailLoginForm" ? "/api/login" : "/api/register";
+  try {
+    const data = await submitAuthRequest(path, { email, password });
+    if (formId === "emailSignupForm") {
+      showAuthMessage(data.message, true);
+      return;
+    }
+    sessionStorage.removeItem(key("token"));
+    token = "";
+    gate.classList.add("hidden");
+    if (!data.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
+    finishNativeLoginIfNeeded();
+  } catch (error) {
+    showAuthMessage(error.message);
+  }
+}
+$("#emailLoginForm").addEventListener("submit", authenticateWithEmail);
+$("#emailSignupForm").addEventListener("submit", authenticateWithEmail);
+$("#showSignup").addEventListener("click", () => {
+  if (!emailAuthEnabled) {
+    showAuthMessage("Configure SMTP dans .env pour activer l’inscription par e-mail.");
+    return;
+  }
+  showAuthForm("emailSignupForm");
+});
+$("#showForgot").addEventListener("click", () => showAuthForm("forgotPasswordForm"));
+document.querySelectorAll(".backToLogin").forEach((button) => {
+  button.addEventListener("click", () => showAuthForm("emailLoginForm"));
+});
+$("#forgotPasswordForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const data = await submitAuthRequest("/api/password/forgot", {
+      email: $("#forgotEmail").value,
+    });
+    showAuthMessage(data.message, true);
+  } catch (error) {
+    showAuthMessage(error.message);
+  }
+});
+let resetToken = "";
+$("#resetPasswordForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const data = await submitAuthRequest("/api/password/reset", {
+      token: resetToken,
+      password: $("#resetPassword").value,
+    });
+    resetToken = "";
+    window.history.replaceState(null, "", location.pathname);
+    showAuthForm("emailLoginForm");
+    showAuthMessage(data.message, true);
+  } catch (error) {
+    showAuthMessage(error.message);
+  }
+});
+document.querySelectorAll("[data-password-toggle]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const inputElement = $(`#${button.dataset.passwordToggle}`);
+    const visible = inputElement.type === "password";
+    inputElement.type = visible ? "text" : "password";
+    button.setAttribute("aria-label", visible ? "Masquer le mot de passe" : "Afficher le mot de passe");
+    button.title = visible ? "Masquer le mot de passe" : "Afficher le mot de passe";
+  });
+});
+$("#pinFallbackToggle").addEventListener("click", () => {
+  const pinForm = $("#pinForm");
+  pinForm.classList.toggle("hidden");
+  if (!pinForm.classList.contains("hidden")) $("#pinInput").focus();
+});
+$("#logoutButton").addEventListener("click", async () => {
+  try {
+    const response = await fetch("/api/logout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    if (!response.ok) throw new Error("La déconnexion a échoué.");
+    sessionStorage.removeItem(key("token"));
+    token = "";
+    location.reload();
+  } catch (error) {
+    showNotice(error.message);
+  }
+});
+
+const lastQuestion = [...history].reverse().find((item) => item.role === "user");
+setMode(lastQuestion?.mode || "assistant");
 renderHistory();
-// Sur le PC, le serveur n'exige pas de code : l'écran d'accès n'apparaît
-// que depuis un autre appareil (téléphone sur le Wi-Fi).
-fetch("/api/status").then((response) => response.json()).then((status) => {
+renderConversationList();
+let emailAuthEnabled = false;
+let nativeTicketPending = false;
+const authErrors = {
+  state: "La connexion a expiré ou n’est pas valide. Réessaie.",
+  notAllowed: "Cette adresse n’est pas autorisée à accéder à l’application.",
+  provider: "La connexion au fournisseur a échoué. Réessaie.",
+  unavailable: "Ce fournisseur de connexion n’est pas configuré.",
+  verification: "Le lien de vérification est invalide ou a expiré.",
+  redirect: "Le retour vers l’application native est invalide.",
+};
+const query = new URLSearchParams(location.search);
+const nativeRedirectUri = query.get("native") === "1" ? query.get("redirect_uri") || "" : "";
+async function finishNativeLoginIfNeeded() {
+  if (!nativeRedirectUri || nativeTicketPending) return;
+  if (nativeRedirectUri !== "atelieria://oauth") {
+    showAuthMessage(authErrors.redirect);
+    return;
+  }
+  nativeTicketPending = true;
+  try {
+    const data = await submitAuthRequest("/api/auth/native/ticket", {
+      redirectUri: nativeRedirectUri,
+    });
+    location.assign(data.redirectUrl);
+  } catch (error) {
+    nativeTicketPending = false;
+    showAuthMessage(error.message);
+  }
+}
+if (query.has("reset")) {
+  resetToken = query.get("reset") || "";
+  showAuthForm("resetPasswordForm");
+  gate.classList.remove("hidden");
+  window.history.replaceState(null, "", location.pathname);
+} else if (query.has("authError")) {
+  showAuthMessage(authErrors[query.get("authError")] || "La connexion a échoué.");
+  gate.classList.remove("hidden");
+  window.history.replaceState(null, "", location.pathname);
+} else if (query.has("verified")) {
+  showAuthMessage("Adresse vérifiée. Tu peux te connecter.", true);
+  gate.classList.remove("hidden");
+  window.history.replaceState(null, "", location.pathname);
+}
+fetch("/api/status", {
+  headers: token ? { "x-app-token": token } : {},
+}).then((response) => response.json()).then((status) => {
   if (!status.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
-  if (status.needsCode && !token) gate.classList.remove("hidden");
+  emailAuthEnabled = status.emailAuthEnabled;
+  const enabledProviders = status.oauthProviders || [];
+  document.querySelectorAll("[data-provider]").forEach((link) => {
+    link.classList.toggle("hidden", !enabledProviders.includes(link.dataset.provider));
+    if (nativeRedirectUri && enabledProviders.includes(link.dataset.provider)) {
+      link.href = `${link.pathname}?flow=native&redirect_uri=${encodeURIComponent(nativeRedirectUri)}`;
+    }
+  });
+  const hasProviders = enabledProviders.length > 0;
+  const resetMode = query.has("reset");
+  $("#oauthOptions").classList.toggle("hidden", !hasProviders || resetMode);
+  $("#authDivider").classList.toggle("hidden", !hasProviders || !emailAuthEnabled || resetMode);
+  $("#emailLoginForm").classList.toggle("hidden", !emailAuthEnabled || resetMode);
+  $("#pinFallbackToggle").classList.toggle("hidden", status.authRequired || !emailAuthEnabled || resetMode);
+  $("#pinForm").classList.toggle("hidden", status.authRequired || resetMode);
+  if (status.accountAuthenticated) $("#logoutButton").classList.remove("hidden");
+  if (status.authenticated && nativeRedirectUri) finishNativeLoginIfNeeded();
+  if (status.requiresLogin || query.has("reset") || query.has("authError") || query.has("verified")) {
+    sessionStorage.removeItem(key("token"));
+    token = "";
+    gate.classList.remove("hidden");
+  } else {
+    gate.classList.add("hidden");
+  }
 }).catch(() => showNotice("Le serveur ne répond pas. Relance l’application sur ton ordinateur."));
 if (token) $("#pinInput").value = token;
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
