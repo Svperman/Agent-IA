@@ -14,6 +14,8 @@ const execFileAsync = promisify(execFile);
 const scryptAsync = promisify(crypto.scrypt);
 const sessions = new Map();
 const pendingApprovals = new Map();
+const activeAutoControlSessions = new Map();
+const cancelledAutoControlRuns = new Map();
 const loginFailures = new Map();
 const emailRequestLimits = new Map();
 const oauthSessions = new Map();
@@ -24,6 +26,8 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_FILE_WRITE_BYTES = 20 * 1024;
 const MAX_SESSIONS = 20;
 const MAX_TOOL_STEPS = 8;
+const MAX_AUTO_CONTROL_STEPS = 24;
+const AUTO_CONTROL_TTL_MS = 5 * 60 * 1000;
 // Pièces jointes du chat : 5 fichiers, 10 Mo chacun, 15 Mo au total
 // (Gemini accepte environ 20 Mo de données intégrées par requête).
 const MAX_ATTACHMENTS = 5;
@@ -70,8 +74,35 @@ const PUBLIC = path.join(__dirname, "mobile");
 const HOST = process.env.AGENT_HOST || "127.0.0.1";
 const PORT = Number(process.env.AGENT_PORT || 4173);
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.6-flash";
-const ACCESS_TOKEN =
-  process.env.AGENT_ACCESS_TOKEN || String(crypto.randomInt(100000, 1000000));
+// Modèles essayés dans l'ordre quand le précédent a épuisé son quota gratuit
+// ou est surchargé. Chaque modèle a son propre quota journalier.
+const MODELS = [...new Set([
+  MODEL,
+  ...(process.env.GEMINI_FALLBACK_MODELS ||
+    "gemini-3.8-flash,gemini-3.7-flash,gemini-3-flash-preview,gemini-flash-latest,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest")
+    .split(",").map((name) => name.trim()).filter(Boolean),
+])];
+// Modèle -> date (ms) jusqu'à laquelle il est mis de côté (quota épuisé ou surcharge).
+const modelCooldowns = new Map();
+// Code d'accès des appareils distants. Sans AGENT_ACCESS_TOKEN, il est créé une
+// fois puis gardé dans .agent-access-code (ignoré par git) : il ne change plus à
+// chaque redémarrage du serveur. Supprime ce fichier pour en générer un nouveau.
+function loadAccessCode() {
+  if (process.env.AGENT_ACCESS_TOKEN) return process.env.AGENT_ACCESS_TOKEN;
+  const file = path.join(__dirname, ".agent-access-code");
+  try {
+    const saved = fs.readFileSync(file, "utf8").trim();
+    if (/^\d{6,}$/.test(saved)) return saved;
+  } catch {}
+  const code = String(crypto.randomInt(100000, 1000000));
+  try {
+    fs.writeFileSync(file, `${code}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch (error) {
+    console.error(`Code d’accès non enregistré (${error.message}) : il changera au prochain démarrage.`);
+  }
+  return code;
+}
+const ACCESS_TOKEN = loadAccessCode();
 const genAI = process.env.GEMINI_API_KEY
   ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
   : null;
@@ -313,6 +344,30 @@ function needsApproval(name) {
   return Boolean(workspace.findPluginTool(name)?.tool.requiresApproval);
 }
 
+function isComputerControlTool(name) {
+  return workspace.findPluginTool(name)?.plugin.id === "ordinateur";
+}
+
+function isAutoControlCancelled(runId) {
+  const expiresAt = cancelledAutoControlRuns.get(runId);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    cancelledAutoControlRuns.delete(runId);
+    return false;
+  }
+  return true;
+}
+
+function isAutoControlActive(runId) {
+  const expiresAt = activeAutoControlSessions.get(runId);
+  if (!expiresAt) return false;
+  if (expiresAt <= Date.now()) {
+    activeAutoControlSessions.delete(runId);
+    return false;
+  }
+  return !isAutoControlCancelled(runId);
+}
+
 // Résumé lisible d'un appel d'outil, affiché dans le bloc « Exécution ».
 function describeCall(name, args = {}) {
   const labels = {
@@ -430,7 +485,7 @@ function listFiles(directory, found = []) {
   return found;
 }
 
-function buildModel() {
+function buildModel(modelName = MODEL) {
   const systemInstruction =
     "Tu es l’agent personnel de l’utilisateur, compétent en développement logiciel, " +
     "informatique, réseaux et sciences. Réponds en français, explique tes choix et vérifie " +
@@ -439,14 +494,17 @@ function buildModel() {
     "(web, calcul, système, git, terminal PowerShell, contrôle de l’ordinateur par capture " +
     "d’écran, souris et clavier) : utilise-les quand ils sont utiles et enchaîne les étapes " +
     "jusqu’à finir la tâche. Si tu n’as pas l’outil executer_commande, donne la commande à " +
-    "l’utilisateur. Pour piloter l’ordinateur : capture d’écran, une action, nouvelle capture " +
-    "pour vérifier. Écritures, commandes et actions sur l’ordinateur exigent l’approbation " +
-    "de l’utilisateur dans l’application : tu demandes, il approuve. Ne demande pas de secrets et " +
-    "ne prétends jamais avoir vérifié une action sans résultat d’outil. Écris en texte simple " +
+    "l’utilisateur. Pour piloter l’ordinateur : capture d’écran, puis une action; chaque action renvoie " +
+    "déjà une capture à jour pour vérifier, sans nouvel appel à capture_ecran. En mode Manuel, chaque action sur l’ordinateur attend l’approbation. En mode " +
+    "Auto, seules les actions de ce plug-in peuvent s’enchaîner sans approbation jusqu’à l’arrêt; " +
+    "les modifications de fichiers et commandes exigent toujours l’approbation. Ne demande pas de secrets et " +
+    "ne prétends jamais avoir vérifié une action sans résultat d’outil. En cas d’erreur d’outil, " +
+    "rapporte le message exact sans en inventer la cause; ne suggère jamais de désactiver un antivirus " +
+    "ni d’ajouter une exclusion. Écris en texte simple " +
     "(gras avec **, blocs de code avec ```), sans formules LaTeX ni $.";
   const memory = loadMemory();
   return genAI.getGenerativeModel({
-    model: MODEL,
+    model: modelName,
     tools: currentTools(),
     systemInstruction: memory
       ? `${systemInstruction}\n\nPréférences mémorisées lors des sessions précédentes ` +
@@ -480,13 +538,94 @@ function modeHint(mode) {
   return hints[mode] || hints.assistant;
 }
 
+// Durée de mise à l'écart d'un modèle selon l'erreur Gemini.
+function cooldownFor(error) {
+  const message = String(error?.message || "");
+  if (error?.status === 429) {
+    const retry = message.match(/retry in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s/i);
+    const seconds = retry ? (Number(retry[1] || 0) * 3600 + Number(retry[2] || 0) * 60 + Number(retry[3] || 0)) : 0;
+    if (/PerDay/i.test(message)) return Math.max(seconds, 3600) * 1000;
+    return Math.max(seconds, 30) * 1000;
+  }
+  if (error?.status === 503 || error?.status === 500 || /overloaded|high demand/i.test(message)) return 60 * 1000;
+  if (error?.status === 404) return 24 * 3600 * 1000; // modèle inconnu pour cette clé
+  return 0;
+}
+
+// Les images (captures d'écran) pèsent lourd : on ne renvoie à Gemini que les
+// plus récentes, les anciennes sont remplacées par une courte note.
+const MAX_HISTORY_IMAGES = 2;
+function trimImages(contents) {
+  let kept = 0;
+  const result = [];
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const content = contents[i];
+    const parts = [];
+    for (let j = content.parts.length - 1; j >= 0; j--) {
+      const part = content.parts[j];
+      if (part.inlineData && /^image\//.test(part.inlineData.mimeType || "")) {
+        if (kept < MAX_HISTORY_IMAGES) { kept++; parts.unshift(part); }
+        else parts.unshift({ text: "[ancienne image retirée pour économiser le quota]" });
+      } else parts.unshift(part);
+    }
+    result.unshift({ ...content, parts });
+  }
+  return result;
+}
+
+// Une signature de réflexion n'est valable que pour le modèle qui l'a produite.
+// Si l'on change de modèle en cours de conversation, Gemini accepte cette valeur
+// documentée à la place.
+const SKIP_SIGNATURE = "skip_thought_signature_validator";
+function adaptForModel(contents, modelName) {
+  return contents.map((content) => {
+    if (content.role !== "model" || content.producedBy === modelName) {
+      const { producedBy, ...rest } = content;
+      return rest;
+    }
+    const parts = content.parts.map((part) => {
+      if (part.functionCall) return { ...part, thoughtSignature: SKIP_SIGNATURE };
+      if (part.thoughtSignature) { const { thoughtSignature, ...rest } = part; return rest; }
+      return part;
+    });
+    return { role: content.role, parts };
+  });
+}
+
 // Remplace model.startChat() de @google/generative-ai : sa session envoie les
 // résultats d'outils avec le rôle « function », que les modèles Gemini récents
 // refusent (« Role 'function' is not supported »). Ici tout ce que l'on envoie
 // a le rôle « user », et l'historique n'avance que si Gemini a répondu.
-function startChat(model) {
+// Si un modèle a épuisé son quota ou est surchargé, on passe au suivant de MODELS.
+function startChat() {
   const history = [];
+  const models = new Map();
   let queue = Promise.resolve();
+  const modelFor = (name) => {
+    if (!models.has(name)) models.set(name, buildModel(name));
+    return models.get(name);
+  };
+  async function generate(content) {
+    const now = Date.now();
+    const available = MODELS.filter((name) => (modelCooldowns.get(name) || 0) <= now);
+    const candidates = available.length ? available : [MODELS[0]];
+    let lastError;
+    for (const name of candidates) {
+      try {
+        const contents = adaptForModel(trimImages([...history, content]), name);
+        const result = await modelFor(name).generateContent({ contents });
+        if (name !== MODEL) console.log(`[${new Date().toISOString()}] Réponse fournie par le modèle de secours ${name}.`);
+        return { result, name };
+      } catch (error) {
+        lastError = error;
+        const cooldown = cooldownFor(error);
+        if (!cooldown) throw error;
+        modelCooldowns.set(name, Date.now() + cooldown);
+        console.error(`[${new Date().toISOString()}] ${name} indisponible (${error.status || "?"}), essai du modèle suivant.`);
+      }
+    }
+    throw lastError;
+  }
   return {
     history,
     sendMessage(request) {
@@ -495,9 +634,9 @@ function startChat(model) {
       );
       const content = { role: "user", parts };
       const run = queue.then(async () => {
-        const result = await model.generateContent({ contents: [...history, content] });
+        const { result, name } = await generate(content);
         const reply = result.response.candidates?.[0]?.content;
-        if (reply?.parts?.length) history.push(content, { role: "model", parts: reply.parts });
+        if (reply?.parts?.length) history.push(content, { role: "model", parts: reply.parts, producedBy: name });
         return result;
       });
       queue = run.catch(() => {});
@@ -520,8 +659,7 @@ function getSession(id, mode) {
       )[0];
       if (oldest) sessions.delete(oldest[0]);
     }
-    const model = buildModel();
-    state = { chat: startChat(model), mode, lastUsed: now };
+    state = { chat: startChat(), mode, lastUsed: now };
     sessions.set(id, state);
   }
 
@@ -690,7 +828,10 @@ function requestApproval(turn) {
   const approval = approvalLabel(call);
   const pending = { turn, call, expiresAt: Date.now() + 5 * 60 * 1000 };
   pendingApprovals.set(approvalId, pending);
-  const timer = setTimeout(() => pendingApprovals.delete(approvalId), 5 * 60 * 1000);
+  const timer = setTimeout(() => {
+    pendingApprovals.delete(approvalId);
+    if (turn.autoControl) activeAutoControlSessions.delete(turn.controlRunId);
+  }, 5 * 60 * 1000);
   timer.unref();
   return {
     type: "approval",
@@ -700,8 +841,8 @@ function requestApproval(turn) {
   };
 }
 
-async function processResult(sessionId, state, result, depth = 0) {
-  if (depth >= MAX_TOOL_STEPS) {
+async function processResult(sessionId, state, result, depth = 0, autoControl = false, controlRunId = "") {
+  if (depth >= (autoControl ? MAX_AUTO_CONTROL_STEPS : MAX_TOOL_STEPS)) {
     return { type: "error", error: "Limite d’étapes d’outils atteinte pour ce message." };
   }
 
@@ -710,14 +851,27 @@ async function processResult(sessionId, state, result, depth = 0) {
     return { type: "answer", text: result.response.text() };
   }
 
-  const turn = { sessionId, state, responses: [], approvals: [], depth };
+  const turn = { sessionId, state, responses: [], approvals: [], depth, autoControl, controlRunId };
   for (const call of calls) {
-    if (needsApproval(call.name)) {
+    const computerTool = isComputerControlTool(call.name);
+    if (computerTool && autoControl && !isAutoControlActive(controlRunId)) {
+      turn.responses.push(...responseParts(call.name, {
+        error: "Le contrôle automatique a été arrêté. Aucune autre action sur l’ordinateur n’a été lancée.",
+      }));
+      continue;
+    }
+    if (needsApproval(call.name) && !(computerTool && autoControl)) {
       turn.approvals.push(call);
     } else {
       const startedAt = Date.now();
       const response = await runToolSafely(call.name, call.args || {});
       recordStep(state, call.name, call.args, response, startedAt);
+      if (computerTool && response?.error) {
+        return {
+          type: "error",
+          error: `${describeCall(call.name, call.args || {})} a échoué : ${response.error}`,
+        };
+      }
       turn.responses.push(...responseParts(call.name, response));
     }
   }
@@ -726,7 +880,7 @@ async function processResult(sessionId, state, result, depth = 0) {
   if (turn.responses.length === 0) return { type: "answer", text: result.response.text() };
 
   const next = await state.chat.sendMessage(orderParts(turn.responses));
-  return processResult(sessionId, state, next, depth + 1);
+  return processResult(sessionId, state, next, depth + 1, autoControl, controlRunId);
 }
 
 async function resolveApproval(approvalId, approve) {
@@ -749,6 +903,14 @@ async function resolveApproval(approvalId, approve) {
     startedAt,
     approve ? undefined : "refused"
   );
+  if (isComputerControlTool(pending.call.name) && (!approve || response?.error)) {
+    return {
+      type: "error",
+      error: approve
+        ? `${describeCall(pending.call.name, pending.call.args || {})} a échoué : ${response.error}`
+        : `${describeCall(pending.call.name, pending.call.args || {})} non exécuté : action refusée.`,
+    };
+  }
   pending.turn.responses.push(...responseParts(pending.call.name, response));
 
   if (pending.turn.approvals.length > 0) return requestApproval(pending.turn);
@@ -757,7 +919,9 @@ async function resolveApproval(approvalId, approve) {
     pending.turn.sessionId,
     pending.turn.state,
     next,
-    pending.turn.depth + 1
+    pending.turn.depth + 1,
+    pending.turn.autoControl,
+    pending.turn.controlRunId
   );
 }
 
@@ -1597,6 +1761,8 @@ async function handleRequest(request, response) {
   if (request.method === "POST" && url.pathname === "/api/logout") {
     const sessionId = getCookie(request, "atelier_session");
     if (sessionId) oauthSessions.delete(sessionId);
+    activeAutoControlSessions.clear();
+    cancelledAutoControlRuns.clear();
     const nativeToken = getRequestToken(request);
     if (nativeToken) nativeAuthTokens.delete(nativeToken);
     const secure = isSecureCookie(request) ? "; Secure" : "";
@@ -1605,6 +1771,21 @@ async function handleRequest(request, response) {
       `atelier_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`
     );
     sendJson(response, 200, { authenticated: false });
+    return;
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/control/stop") {
+    const body = await readJson(request);
+    const runId = String(body.runId || "").slice(0, 80);
+    if (!/^[\w.-]{1,80}$/.test(runId)) {
+      sendJson(response, 400, { error: "Identifiant de contrôle invalide." });
+      return;
+    }
+    activeAutoControlSessions.delete(runId);
+    cancelledAutoControlRuns.set(runId, Date.now() + AUTO_CONTROL_TTL_MS);
+    const timer = setTimeout(() => cancelledAutoControlRuns.delete(runId), AUTO_CONTROL_TTL_MS);
+    timer.unref();
+    sendJson(response, 200, { stopped: true });
     return;
   }
 
@@ -1617,23 +1798,60 @@ async function handleRequest(request, response) {
     const sessionId = String(body.sessionId || "").slice(0, 80);
     const message = String(body.message || "").trim();
     const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+    const controlMode = body.controlMode === undefined ? "manual" : body.controlMode;
+    const controlRunId = String(body.controlRunId || "").slice(0, 80);
     if (
       !/^[\w.-]{1,80}$/.test(sessionId) ||
       (!message && attachments.length === 0) ||
-      message.length > 12000
+      message.length > 12000 ||
+      !["manual", "auto"].includes(controlMode) ||
+      (controlMode === "auto" && !/^[\w.-]{1,80}$/.test(controlRunId))
     ) {
       sendJson(response, 400, { error: "Message ou identifiant de session invalide." });
       return;
     }
+    if (controlMode === "auto" && isAutoControlCancelled(controlRunId)) {
+      cancelledAutoControlRuns.delete(controlRunId);
+      sendJson(response, 200, {
+        type: "answer",
+        text: "Contrôle automatique arrêté avant son démarrage.",
+        steps: [],
+      });
+      return;
+    }
     const parts = [
       ...(message ? [{ text: message }] : [{ text: "Voici des pièces jointes." }]),
+      {
+        text: controlMode === "auto"
+          ? "Mode de contrôle de l’ordinateur : AUTO. Tu peux enchaîner les gestes nécessaires à la demande sans approbation individuelle. Limite-toi aux gestes nécessaires puis arrête dès que la tâche est terminée. Les commandes et modifications de fichiers restent soumises à approbation."
+          : "Mode de contrôle de l’ordinateur : MANUEL. Demande l’approbation de l’utilisateur avant chaque geste qui agit sur son ordinateur.",
+      },
       ...attachmentsToParts(attachments),
     ];
     const mode = normalizeMode(body.mode);
     const state = getSession(sessionId, mode);
+    if (controlMode === "auto") {
+      activeAutoControlSessions.set(controlRunId, Date.now() + AUTO_CONTROL_TTL_MS);
+    } else {
+      activeAutoControlSessions.delete(controlRunId);
+    }
     state.steps = [];
-    const result = await state.chat.sendMessage(parts);
-    const reply = await processResult(sessionId, state, result);
+    let reply;
+    try {
+      const result = await state.chat.sendMessage(parts);
+      reply = await processResult(
+        sessionId,
+        state,
+        result,
+        0,
+        controlMode === "auto",
+        controlRunId
+      );
+    } catch (error) {
+      activeAutoControlSessions.delete(controlRunId);
+      throw error;
+    }
+    if (reply.type !== "approval") activeAutoControlSessions.delete(controlRunId);
     sendJson(response, 200, { ...reply, steps: state.steps.splice(0) });
     return;
   }
@@ -1644,8 +1862,11 @@ async function handleRequest(request, response) {
       sendJson(response, 400, { error: "Décision d’approbation invalide." });
       return;
     }
-    const state = pendingApprovals.get(body.approvalId)?.turn.state;
+    const pending = pendingApprovals.get(body.approvalId);
+    const state = pending?.turn.state;
+    const controlRunId = pending?.turn.controlRunId;
     const reply = await resolveApproval(body.approvalId, body.approve);
+    if (reply.type !== "approval" && controlRunId) activeAutoControlSessions.delete(controlRunId);
     sendJson(response, 200, { ...reply, steps: state?.steps?.splice(0) || [] });
     return;
   }
@@ -1712,24 +1933,30 @@ const server = http.createServer((request, response) => {
   handleRequest(request, response).catch((error) => {
     if (response.headersSent || response.destroyed) return;
     const status = error.status || 502;
-    if (status >= 500) console.error(`[${new Date().toISOString()}] ${error.message}`);
-    sendJson(
-      response,
-      status,
-      {
-        error:
-          status >= 500
-            ? "L’agent n’a pas pu terminer cette action. Vérifie le serveur et la clé Gemini."
-            : error.message,
-      }
-    );
+    const fromGemini = /GoogleGenerativeAI/.test(error.message || "");
+    if (status >= 500 || fromGemini) console.error(`[${new Date().toISOString()}] ${error.message}`);
+    let message = error.message;
+    if (fromGemini && status === 429) {
+      const perDay = /PerDay/i.test(message);
+      const retry = message.match(/retry in ([\dhms.]+)/i)?.[1]?.replace(/\.\d+s$/, "s");
+      message = perDay
+        ? `Quota gratuit de Gemini épuisé pour aujourd’hui${retry ? ` (réessaie dans ${retry})` : ""}. ` +
+          "Chaque étape de l’agent (capture, clic…) compte comme une requête. Tous les modèles de secours sont aussi épuisés. Active la facturation sur Google AI Studio pour lever la limite."
+        : "Trop de requêtes envoyées à Gemini en peu de temps. Attends une minute puis réessaie.";
+    } else if (fromGemini && status === 503) {
+      message = "Le modèle Gemini est surchargé pour le moment. Réessaie dans quelques instants.";
+    } else if (fromGemini || status >= 500) {
+      message = "L’agent n’a pas pu terminer cette action. Le détail de l’erreur est affiché dans le terminal du serveur.";
+    }
+    sendJson(response, fromGemini && status < 500 && status !== 429 ? 502 : status, { error: message });
   });
 });
 
 server.listen(PORT, HOST, () => {
   console.log(`Agent mobile prêt. Projet : ${ROOT}`);
   console.log(`Modèle : ${MODEL}${genAI ? "" : " (clé API manquante)"}`);
-  console.log(`Code d’accès temporaire : ${ACCESS_TOKEN}`);
+  if (genAI && MODELS.length > 1) console.log(`Modèles de secours : ${MODELS.slice(1).join(", ")}`);
+  console.log(`Code d’accès : ${ACCESS_TOKEN}`);
   console.log(`Ouvre sur ce PC : http://localhost:${PORT}`);
   if (HOST !== "127.0.0.1" && HOST !== "localhost") {
     const addresses = Object.values(os.networkInterfaces())

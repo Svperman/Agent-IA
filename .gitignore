@@ -7,3 +7,6 @@ mobile/.expo/
 mobile/dist/
 .DS_Store
 .agent-plugins.json
+
+.agent-access-code
+plugins/.bin/

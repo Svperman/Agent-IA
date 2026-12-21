@@ -96,7 +96,12 @@
               </div>
             </div>
             <textarea id="message" rows="1" placeholder="Décris ce que tu veux faire…" aria-label="Ton message"></textarea>
+            <select id="computerMode" class="computer-mode" aria-label="Mode de contrôle de l’ordinateur" title="Manuel : approbation de chaque geste. Auto : les gestes s’enchaînent jusqu’à Arrêter.">
+              <option value="manual">Manuel</option>
+              <option value="auto">Auto</option>
+            </select>
             <button id="send" class="send-button" aria-label="Envoyer" type="submit"><span>↑</span></button>
+            <button id="stopControl" class="stop-control hidden" type="button" aria-label="Arrêter le contrôle automatique" title="Arrêter le contrôle automatique">■</button>
           </div>
           <input id="pickImages" type="file" accept="image/*" multiple hidden />
           <input id="pickCamera" type="file" accept="image/*" capture="environment" hidden />
@@ -220,12 +225,12 @@
           <button type="submit">Changer le mot de passe <span>→</span></button>
           <div class="auth-links"><button class="backToLogin" type="button">Retour à la connexion</button></div>
         </form>
-        <button id="pinFallbackToggle" class="pin-fallback-toggle hidden" type="button">Se connecter avec le code du serveur</button>
-        <form id="pinForm" class="auth-form">
+        <form id="pinForm" class="auth-form hidden">
           <label for="pinInput">Code d’accès du serveur</label>
           <input id="pinInput" inputmode="numeric" autocomplete="one-time-code" maxlength="64" placeholder="Code affiché sur le PC" aria-label="Code d’accès" />
-          <button>Ouvrir l’atelier <span>→</span></button>
+          <button type="submit">Ouvrir l’atelier <span>→</span></button>
         </form>
+        <button id="gateClose" class="gate-close hidden" type="button">Fermer</button>
       </div>
     </div>
     </div>

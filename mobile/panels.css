@@ -371,3 +371,7 @@
   .plugin-tools { padding-left: 0; }
   .browser-reader, .browser-frame { min-height: 55dvh; }
 }
+
+/* Bouton Fermer de la fenêtre de connexion (quand on est déjà connecté). */
+.gate-close { margin-top: 14px; background: transparent; border: 0; color: #9c9ba6; font-size: 13px; cursor: pointer; text-decoration: underline; }
+.gate-close:hover { color: #eceaf0; }

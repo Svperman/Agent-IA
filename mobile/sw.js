@@ -1,6 +1,6 @@
 // Réseau d'abord, cache en secours : une mise à jour de l'app est visible dès
 // le rechargement (avant, l'ancien app.js restait servi depuis le cache).
-const CACHE = "atelier-ia-v6";
+const CACHE = "atelier-ia-v8";
 const SHELL = ["/", "/index.html", "/styles.css", "/sidebar.css", "/panels.css", "/app.js", "/panels.js", "/manifest.webmanifest"];
 self.addEventListener("install", (event) => {
   self.skipWaiting();

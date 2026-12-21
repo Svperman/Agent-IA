@@ -4,6 +4,8 @@ const welcome = $("#welcome");
 const form = $("#composer");
 const input = $("#message");
 const sendButton = $("#send");
+const computerModeSelect = $("#computerMode");
+const stopControlButton = $("#stopControl");
 const gate = $("#pinGate");
 const approvalBox = $("#approval");
 const notice = $("#notice");
@@ -12,6 +14,8 @@ const accountMenu = $("#accountMenu");
 const modes = [...document.querySelectorAll(".mode")];
 let mode = "assistant";
 let locked = false;
+let autoControlActive = false;
+let autoControlRunId = "";
 const key = (name) => `atelier:${name}`;
 const newSessionId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 function conversationTitle(messages) {
@@ -19,6 +23,8 @@ function conversationTitle(messages) {
   return firstQuestion ? firstQuestion.text.trim().replace(/\s+/g, " ").slice(0, 64) : "Nouvelle conversation";
 }
 let token = sessionStorage.getItem(key("token")) || "";
+const savedComputerMode = localStorage.getItem(key("computer-mode"));
+computerModeSelect.value = savedComputerMode === "auto" ? "auto" : "manual";
 let sessionId = localStorage.getItem(key("session")) || newSessionId();
 const legacyHistory = JSON.parse(localStorage.getItem(key("history")) || "[]");
 let conversations = JSON.parse(localStorage.getItem(key("conversations")) || "[]");
@@ -44,6 +50,26 @@ function showNotice(message) {
   notice.classList.remove("hidden");
 }
 function hideNotice() { notice.classList.add("hidden"); }
+function setAutoControlActive(active, runId = "") {
+  autoControlActive = active;
+  autoControlRunId = active ? runId : "";
+  stopControlButton.classList.toggle("hidden", !active);
+  stopControlButton.disabled = false;
+  sendButton.disabled = active || locked;
+}
+async function stopAutoControl() {
+  if (!autoControlActive || stopControlButton.disabled) return;
+  const runId = autoControlRunId;
+  stopControlButton.disabled = true;
+  try {
+    await request("/api/control/stop", { runId });
+    setAutoControlActive(false);
+    showNotice("Contrôle automatique arrêté. Le geste déjà en cours a pu se terminer.");
+  } catch (error) {
+    stopControlButton.disabled = false;
+    showNotice(error.message);
+  }
+}
 function setAccountState(authenticated) {
   $("#accountSummaryStatus").textContent = authenticated ? "Connecté" : "Non connecté";
   $("#accountStatus").textContent = authenticated
@@ -300,8 +326,9 @@ async function request(path, payload) {
   });
   const data = await response.json();
   if (response.status === 401) {
-    sessionStorage.removeItem(key("token")); token = ""; gate.classList.remove("hidden");
-    throw new Error("Code d’accès refusé. Essaie à nouveau.");
+    sessionStorage.removeItem(key("token")); token = "";
+    showNotice("Accès refusé par le serveur.");
+    throw new Error("Accès refusé par le serveur.");
   }
   if (!response.ok) throw new Error(data.error || "La requête a échoué.");
   return data;
@@ -330,15 +357,21 @@ function handleResult(result) {
   // Étapes d'exécution de l'agent (outils, plug-ins) : voir panels.js.
   if (Array.isArray(result.steps) && result.steps.length) window.showAgentSteps?.(result.steps);
   if (result.type === "approval") showApproval(result);
-  else if (result.type === "error") showNotice(result.error);
-  else if (result.text) addMessage("assistant", result.text);
+  else {
+    setAutoControlActive(false);
+    if (result.type === "error") showNotice(result.error);
+    else if (result.text) addMessage("assistant", result.text);
+  }
 }
 async function regenerateMessage(row) {
-  if (locked) return;
+  if (locked || autoControlActive) return;
   const text = row.dataset.message || "";
   if (!text.trim() || row.querySelector(".message-files")) return;
   locked = true;
   sendButton.disabled = true;
+  const controlMode = computerModeSelect.value;
+  const controlRunId = controlMode === "auto" ? newSessionId() : "";
+  if (controlRunId) setAutoControlActive(true, controlRunId);
   document.querySelectorAll(".message-action").forEach((button) => { button.disabled = true; });
   hideNotice();
   showTyping();
@@ -347,16 +380,19 @@ async function regenerateMessage(row) {
       sessionId,
       message: text,
       mode: row.dataset.mode || "assistant",
+      controlMode,
+      controlRunId,
       attachments: [],
     });
     finishTyping();
     handleResult(result);
   } catch (error) {
     finishTyping();
+    if (autoControlActive) await stopAutoControl();
     showNotice(error.message);
   } finally {
     locked = false;
-    sendButton.disabled = false;
+    sendButton.disabled = autoControlActive;
     document.querySelectorAll(".message-action").forEach((button) => {
       const message = button.closest(".message");
       button.disabled = !message?.dataset.message?.trim()
@@ -371,24 +407,39 @@ async function decide(approvalId, approve) {
     const result = await request("/api/approval", { approvalId, approve });
     finishTyping();
     handleResult(result);
-  } catch (error) { finishTyping(); showNotice(error.message); }
+  } catch (error) {
+    finishTyping();
+    showNotice(error.message);
+  }
 }
 async function sendMessage(text) {
   const files = pending.slice();
-  if (locked || (!text.trim() && files.length === 0)) return;
+  if (locked || autoControlActive || (!text.trim() && files.length === 0)) {
+    if (autoControlActive) showNotice("Arrête le contrôle automatique avant d’envoyer un autre message.");
+    return;
+  }
   locked = true; sendButton.disabled = true; hideNotice();
+  const controlMode = computerModeSelect.value;
+  const controlRunId = controlMode === "auto" ? newSessionId() : "";
+  if (controlRunId) setAutoControlActive(true, controlRunId);
   addMessage("user", text.trim(), true, files);
   pending = []; renderPending();
   showTyping();
   try {
     const result = await request("/api/chat", {
-      sessionId, message: text.trim(), mode,
+      sessionId, message: text.trim(), mode, controlMode, controlRunId,
       attachments: files.map(({ name, mimeType, data }) => ({ name, mimeType, data })),
     });
     finishTyping();
     handleResult(result);
-  } catch (error) { finishTyping(); showNotice(error.message); }
-  finally { locked = false; sendButton.disabled = false; input.focus(); }
+  } catch (error) {
+    finishTyping();
+    if (autoControlActive) await stopAutoControl();
+    showNotice(error.message);
+  }
+  finally {
+    locked = false; sendButton.disabled = autoControlActive; input.focus();
+  }
 }
 
 // --- Pièces jointes (bouton +, coller, glisser-déposer) -----------------
@@ -487,10 +538,19 @@ form.addEventListener("drop", (event) => {
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (autoControlActive) {
+    showNotice("Arrête le contrôle automatique avant d’envoyer un autre message.");
+    return;
+  }
   const value = input.value;
   input.value = ""; input.style.height = "auto";
   sendMessage(value);
 });
+computerModeSelect.addEventListener("change", () => {
+  localStorage.setItem(key("computer-mode"), computerModeSelect.value);
+  if (computerModeSelect.value === "manual") stopAutoControl();
+});
+stopControlButton.addEventListener("click", stopAutoControl);
 input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, 140)}px`; });
 input.addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); form.requestSubmit(); } });
 modes.forEach((button) => button.addEventListener("click", () => setMode(button.dataset.mode)));
@@ -517,19 +577,27 @@ $("#accountLoginButton").addEventListener("click", () => {
 document.querySelectorAll(".history-tab").forEach((button) => {
   button.addEventListener("click", () => setHistoryFilter(button.dataset.historyFilter));
 });
+// Code d'accès du serveur (affiché dans le terminal du PC) pour les autres appareils.
 $("#pinForm").addEventListener("submit", async (event) => {
   event.preventDefault();
-  token = $("#pinInput").value.trim();
+  const code = $("#pinInput").value.trim();
+  if (!code) return;
   try {
-    const response = await fetch("/api/auth", { method: "POST", headers: { "content-type": "application/json", "x-app-token": token }, body: "{}" });
-    const data = await response.json();
-    if (!response.ok) throw new Error("Code incorrect. Le code est affiché dans le terminal du serveur.");
-    sessionStorage.setItem(key("token"), token); gate.classList.add("hidden");
-    setAccountState(false);
+    const response = await fetch("/api/auth", { method: "POST", headers: { "content-type": "application/json", "x-app-token": code }, body: "{}" });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 429) throw new Error(data.error || "Trop d’essais. Réessaie dans 15 minutes.");
+    if (!response.ok) throw new Error("Code incorrect. Le code est affiché dans le terminal du serveur, sur le PC.");
+    token = code;
+    sessionStorage.setItem(key("token"), token);
+    gate.classList.add("hidden");
+    $("#accountSummaryStatus").textContent = "Connecté par code";
+    $("#accountStatus").textContent = "Cet appareil est connecté avec le code du serveur.";
+    $("#accountLoginButton").classList.add("hidden");
     if (!data.configured) showNotice("Ajoute GEMINI_API_KEY dans le fichier .env pour activer le modèle IA.");
   } catch (error) { showAuthMessage(error.message); }
 });
 $("#pinInput").addEventListener("input", () => { showAuthMessage(""); });
+$("#gateClose").addEventListener("click", () => gate.classList.add("hidden"));
 
 function showAuthMessage(message, success = false) {
   const error = $("#authError");
@@ -624,11 +692,6 @@ document.querySelectorAll("[data-password-toggle]").forEach((button) => {
     button.title = visible ? "Masquer le mot de passe" : "Afficher le mot de passe";
   });
 });
-$("#pinFallbackToggle").addEventListener("click", () => {
-  const pinForm = $("#pinForm");
-  pinForm.classList.toggle("hidden");
-  if (!pinForm.classList.contains("hidden")) $("#pinInput").focus();
-});
 $("#logoutButton").addEventListener("click", async () => {
   try {
     const response = await fetch("/api/logout", {
@@ -709,9 +772,17 @@ fetch("/api/status", {
   $("#oauthOptions").classList.toggle("hidden", !hasProviders || resetMode);
   $("#authDivider").classList.toggle("hidden", !hasProviders || !emailAuthEnabled || resetMode);
   $("#emailLoginForm").classList.toggle("hidden", !emailAuthEnabled || resetMode);
-  $("#pinFallbackToggle").classList.toggle("hidden", status.authRequired || !emailAuthEnabled || resetMode);
+  // Sans comptes configurés (Google, GitHub, e-mail), l'accès se fait par le code du serveur.
   $("#pinForm").classList.toggle("hidden", status.authRequired || resetMode);
+  $("#gateClose").classList.toggle("hidden", !status.authenticated);
   setAccountState(status.accountAuthenticated);
+  if (status.authenticated && !status.authRequired) {
+    $("#accountSummaryStatus").textContent = status.needsCode ? "Connecté par code" : "Connecté sur ce PC";
+    $("#accountStatus").textContent = status.needsCode
+      ? "Cet appareil est connecté avec le code du serveur."
+      : "Sur ce PC, tu as accès à tout sans code ni compte.";
+    $("#accountLoginButton").classList.add("hidden");
+  }
   if (status.authenticated && nativeRedirectUri) finishNativeLoginIfNeeded();
   if (status.requiresLogin || query.has("reset") || query.has("authError") || query.has("verified")) {
     sessionStorage.removeItem(key("token"));
@@ -721,5 +792,4 @@ fetch("/api/status", {
     gate.classList.add("hidden");
   }
 }).catch(() => showNotice("Le serveur ne répond pas. Relance l’application sur ton ordinateur."));
-if (token) $("#pinInput").value = token;
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
